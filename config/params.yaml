@@ -3,13 +3,13 @@
     # 输入 PCD 点云文件路径
     # 路径说明：通过global_config或launch参数指定，此处为默认值
     # 实际运行时由 global_config.global_config.OCTOPLANNER_PCD_FILE_PATH 或 launch params_file 参数决定
-    input_pcd: "/home/ztl/slam_data/3d_map/3dmap.pcd"  # 默认路径，可被global_config覆盖
+    input_pcd: "/home/ywj/slam_data/3d_map/1f_down10.pcd"  # 默认路径，可被global_config覆盖
 
     # 输出 .bt 八叉树文件（不填则自动与 PCD 同名，e.g. 3dmap.pcd → 3dmap.bt）
     # output_bt: "result_cleaned.bt"
 
     # OctoMap 构建参数
-    resolution: 0.2            # 体素分辨率（米），建议与 PCD 降采样分辨率一致
+    resolution: 0.5            # 体素分辨率（米），建议与 PCD 降采样分辨率一致
     min_points_per_voxel: 1    # 每个体素至少需要的点数，已降采样的点云建议设为 1
     min_cluster_voxels: 2      # 最小连通聚类体素数，已降采样的点云建议设为 1
 
