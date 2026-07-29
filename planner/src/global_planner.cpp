@@ -35,6 +35,7 @@ namespace global_planner
 
         octree_ = map;
         map_ready_ = true;
+        cacheMetricBounds();
         buildOccupancyCache();
         rebuildPreblockedCells();
         rebuildDerivedLayers();
@@ -604,6 +605,10 @@ namespace global_planner
 
 #pragma omp for schedule(dynamic, 256)
             for (int64_t i = 0; i < cand_total; ++i) {
+                // 进度计数放在最前面，避免 continue 跳过导致进度卡住
+                const int done = processed.fetch_add(1) + 1;
+                const int pct = done * 100 / static_cast<int>(cand_total);
+
                 const auto & c = cand_vec[static_cast<size_t>(i)];
                 if (!isInsideMetricBounds(c)) continue;
                 if (isOccupiedCell(c)) continue;
@@ -624,8 +629,6 @@ namespace global_planner
                     my_pb.insert(c);
                 }
 
-                const int done = processed.fetch_add(1) + 1;
-                const int pct = done * 100 / static_cast<int>(cand_total);
                 if (pct >= next_log_pct) {
 #pragma omp critical
                     if (pct >= next_log_pct) {
@@ -866,13 +869,29 @@ namespace global_planner
 
     bool GlobalPlanner::isInsideMetricBounds(const GridIndex & idx) const
     {
+        const auto p = gridToWorld(idx);
+        return p.x() >= static_cast<float>(metric_min_.x) && p.x() <= static_cast<float>(metric_max_.x) &&
+            p.y() >= static_cast<float>(metric_min_.y) && p.y() <= static_cast<float>(metric_max_.y) &&
+            p.z() >= static_cast<float>(metric_min_.z) && p.z() <= static_cast<float>(metric_max_.z);
+    }
+
+    bool GlobalPlanner::isInsideGridBounds(const GridIndex & idx) const
+    {
+        return idx.x >= grid_min_.x && idx.x <= grid_max_.x &&
+               idx.y >= grid_min_.y && idx.y <= grid_max_.y &&
+               idx.z >= grid_min_.z && idx.z <= grid_max_.z;
+    }
+
+    void GlobalPlanner::cacheMetricBounds()
+    {
+        if (!octree_) return;
         double min_x, min_y, min_z, max_x, max_y, max_z;
         octree_->getMetricMin(min_x, min_y, min_z);
         octree_->getMetricMax(max_x, max_y, max_z);
-        const auto p = gridToWorld(idx);
-        return p.x() >= static_cast<float>(min_x) && p.x() <= static_cast<float>(max_x) &&
-            p.y() >= static_cast<float>(min_y) && p.y() <= static_cast<float>(max_y) &&
-            p.z() >= static_cast<float>(min_z) && p.z() <= static_cast<float>(max_z);
+        metric_min_ = PointPose{min_x, min_y, min_z};
+        metric_max_ = PointPose{max_x, max_y, max_z};
+        grid_min_ = worldToGrid(min_x, min_y, min_z);
+        grid_max_ = worldToGrid(max_x, max_y, max_z);
     }
 
     bool GlobalPlanner::isOccupiedCell(const GridIndex & idx) const
@@ -1170,6 +1189,7 @@ namespace global_planner
 
         octree_ = map;
         map_ready_ = true;
+        cacheMetricBounds();
 
         if (loadPlanningCache(cache_path)) {
             std::cout << "GlobalPlanner: using cached planning layers." << std::endl;
@@ -1211,11 +1231,8 @@ namespace global_planner
         std::vector<GridIndex> pb_vec(preblocked_cells_.begin(), preblocked_cells_.end());
 
         // === 构建密集三维布尔网格（O(1) 无哈希查找，替代 unordered_set） ===
-        double min_x, min_y, min_z, max_x, max_y, max_z;
-        octree_->getMetricMin(min_x, min_y, min_z);
-        octree_->getMetricMax(max_x, max_y, max_z);
-        const GridIndex gmin = worldToGrid(min_x, min_y, min_z);
-        const GridIndex gmax = worldToGrid(max_x, max_y, max_z);
+        const GridIndex gmin = grid_min_;
+        const GridIndex gmax = grid_max_;
         const int64_t dim_x = static_cast<int64_t>(gmax.x - gmin.x + 1);
         const int64_t dim_y = static_cast<int64_t>(gmax.y - gmin.y + 1);
         const int64_t dim_z = static_cast<int64_t>(gmax.z - gmin.z + 1);
@@ -1248,16 +1265,18 @@ namespace global_planner
                   << " = " << grid_size << " cells) in "
                   << ((clock() - build_start) / static_cast<double>(CLOCKS_PER_SEC)) << " s" << std::endl;
 
-        // 预计算邻居偏移（球体内的整数偏移）
-        std::vector<GridIndex> neighbor_offsets;
-        neighbor_offsets.reserve(static_cast<size_t>((2 * radius_cells + 1) * (2 * radius_cells + 1) * (2 * radius_cells + 1)));
+        // 预计算邻居偏移和距离（避免循环内 sqrt）
+        struct NeighborInfo { GridIndex off; double dist; };
+        std::vector<NeighborInfo> neighbor_infos;
+        neighbor_infos.reserve(static_cast<size_t>((2 * radius_cells + 1) * (2 * radius_cells + 1) * (2 * radius_cells + 1)));
         for (int dx = -radius_cells; dx <= radius_cells; ++dx) {
             for (int dy = -radius_cells; dy <= radius_cells; ++dy) {
                 for (int dz = -radius_cells; dz <= radius_cells; ++dz) {
                     if (dx == 0 && dy == 0 && dz == 0) continue;
-                    const double d = std::sqrt(static_cast<double>(dx * dx + dy * dy + dz * dz));
-                    if (d <= static_cast<double>(radius_cells)) {
-                        neighbor_offsets.push_back({dx, dy, dz});
+                    const double dist_sq = static_cast<double>(dx * dx + dy * dy + dz * dz);
+                    const double dist = std::sqrt(dist_sq);
+                    if (dist <= static_cast<double>(radius_cells)) {
+                        neighbor_infos.push_back({{dx, dy, dz}, dist});
                     }
                 }
             }
@@ -1280,24 +1299,26 @@ namespace global_planner
                 const auto & c = pb_vec[static_cast<size_t>(i)];
                 const int64_t base_lin = grid_linear(c);
 
-                for (const auto & off : neighbor_offsets) {
-                    const GridIndex n{c.x + off.x, c.y + off.y, c.z + off.z};
-                    if (!isInsideMetricBounds(n)) {
+                for (const auto & ni : neighbor_infos) {
+                    const GridIndex n{c.x + ni.off.x, c.y + ni.off.y, c.z + ni.off.z};
+                    // O(1) 整数边界检查，替代昂贵的 isInsideMetricBounds
+                    if (n.x < gmin.x || n.x > gmax.x ||
+                        n.y < gmin.y || n.y > gmax.y ||
+                        n.z < gmin.z || n.z > gmax.z) {
                         continue;
                     }
                     const int64_t n_lin = base_lin +
-                        off.x * dim_y * dim_z +
-                        off.y * dim_z +
-                        off.z;
+                        ni.off.x * dim_y * dim_z +
+                        ni.off.y * dim_z +
+                        ni.off.z;
                     if (!traversable_grid[n_lin]) {
                         continue;
                     }
                     if (preblocked_grid[n_lin]) {
                         continue;
                     }
-                    // Nav2-style exponential inflation
-                    const double d = std::sqrt(
-                        static_cast<double>(off.x * off.x + off.y * off.y + off.z * off.z));
+                    // Nav2-style exponential inflation（用预计算的距离）
+                    const double d = ni.dist;
                     double cst = 0.0;
                     const double res = octree_->getResolution();
                     const double inscribed_cells = robot_radius_ / res;

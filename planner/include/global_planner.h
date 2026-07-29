@@ -166,6 +166,12 @@ private:
 
   void rebuildPreblockedCells();
 
+  /** 缓存 octomap 的度量边界和网格边界（避免反复调用 O(n) 的 getMetricMin/Max） */
+  void cacheMetricBounds();
+
+  /** 使用网格索引做边界检查（O(1) 整数比较，无需坐标转换） */
+  bool isInsideGridBounds(const GridIndex & idx) const;
+
 //   void onExternalPreblockedMarker(const visualization_msgs::msg::Marker::SharedPtr msg);
 
   void rebuildPreblockedCostmap();
@@ -299,6 +305,9 @@ private:
   PointPose start_point_;
   PointPose goal_point_;
   PointPose goal_pose_;
+
+  /// 缓存的 octomap 度量边界（避免每次调用 O(n) 的 getMetricMin/Max）
+  PointPose metric_min_, metric_max_;
 
   std::vector<PointPose> planner_results_;
 
