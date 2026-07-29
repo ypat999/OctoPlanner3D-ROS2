@@ -3,7 +3,7 @@
     # 输入 PCD 点云文件路径
     # 路径说明：通过global_config或launch参数指定，此处为默认值
     # 实际运行时由 global_config.global_config.OCTOPLANNER_PCD_FILE_PATH 或 launch params_file 参数决定
-    input_pcd: "/home/ywj/slam_data/3d_map/1f_down10.pcd"  # 默认路径，可被global_config覆盖
+    input_pcd: "/home/ztl/slam_data/3d_map/1f_down10.pcd"  # 默认路径，可被global_config覆盖
 
     # 输出 .bt 八叉树文件（不填则自动与 PCD 同名，e.g. 3dmap.pcd → 3dmap.bt）
     # output_bt: "result_cleaned.bt"
@@ -59,7 +59,7 @@
     # 起点/终点吸附搜索半径（栅格数），用于找到最近的可行点
     # 增加此值可在更大的范围内搜索平坦区域作为起点/终点，减少从路沿/草丛开始
     # 注意：修改此参数不会触发缓存重新计算，需手动删除 .bt_planning_cache 或接受当前缓存
-    snap_search_radius_cells: 2
+    snap_search_radius_cells: 10
 
     # ===== 地面支撑参数（跨楼层/跨楼梯能力）=====
     # 是否要求地面支撑（关闭可支持飞行模式）
