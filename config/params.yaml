@@ -88,7 +88,7 @@
     # 此值定义了从障碍物边缘开始代价场影响的最大距离（栅格数）
     # 增大此值可让路径更远离障碍物，但也会增加规划计算量
     # 典型值：2~25；建议与 robot_radius/resolution 相当或更大
-    preblocked_costmap_radius_cells: 25
+    preblocked_costmap_radius_cells: 10
 
     # 预阻塞代价权重，增加此值会让路径更远离障碍物
     # 增加此值可减少靠近草丛和路沿的行为，路径会保持在更平坦的区域
