@@ -9,7 +9,7 @@
     # output_bt: "result_cleaned.bt"
 
     # OctoMap 构建参数
-    resolution: 0.5            # 体素分辨率（米），建议与 PCD 降采样分辨率一致
+    resolution: 0.4            # 体素分辨率（米），建议与 PCD 降采样分辨率一致
     min_points_per_voxel: 1    # 每个体素至少需要的点数，已降采样的点云建议设为 1
     min_cluster_voxels: 2      # 最小连通聚类体素数，已降采样的点云建议设为 1
 
@@ -69,11 +69,11 @@
     # 开启此选项可减少跨越草丛和路沿的行为，要求路径点正下方必须有支撑
     # 注意：分辨率降低时（如0.25），严格模式只查下方1格（0.25m），容易失效
     # 如果频繁规划失败，建议关闭此选项并增大 ground_support_depth_cells
-    strict_direct_ground_support: false
+    strict_direct_ground_support: true
 
     # 地面支撑XY半径（栅格数），增加可支持斜坡
     # 减小此值可减少跨越小障碍物（如路沿、小草丛），保持更大的平坦区域
-    ground_support_xy_radius_cells: 2
+    ground_support_xy_radius_cells: 1
 
     # 地面支撑深度（栅格数），增加可支持跨楼梯
     # 减小此值可减少跨越台阶和楼梯，适合走平路场景
@@ -92,7 +92,7 @@
 
     # 预阻塞代价权重，增加此值会让路径更远离障碍物
     # 增加此值可减少靠近草丛和路沿的行为，路径会保持在更平坦的区域
-    preblocked_costmap_weight: 6.0
+    preblocked_costmap_weight: 20.0
 
     # 代价衰减因子（Nav2 风格）：控制从 inscribed_radius 到 inflation_radius 的衰减速度
     # cost = exp(-factor * normalized_distance)，factor 越大衰减越快，窄通道 cost 叠加更平缓

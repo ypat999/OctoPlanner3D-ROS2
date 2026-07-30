@@ -10,6 +10,7 @@
 
 #include <algorithm>
 #include <array>
+#include <chrono>
 #include <cmath>
 #include <cstddef>
 #include <cstdint>
@@ -310,6 +311,15 @@ private:
 
   int num_threads_ = 0;  // OpenMP 线程数，0 = 使用默认值
 
+  /** 全局墙钟起点：在 setOctomap / setOctomapWithCache / startPlan 入口重置，
+   *  所有日志输出统一用 elapsedSec() 算差值，避免多线程下 clock() 累加 CPU 时间导致数值膨胀。
+   *  使用 steady_clock 保证不受系统时间回拨影响，且 OpenMP 多线程下语义正确。 */
+  std::chrono::steady_clock::time_point global_start_;
+  inline void resetGlobalTimer() { global_start_ = std::chrono::steady_clock::now(); }
+  inline double elapsedSec() const {
+    return std::chrono::duration<double>(std::chrono::steady_clock::now() - global_start_).count();
+  }
+
   std::uint64_t plan_seq_ = 0;
   std::uint64_t last_success_seq_ = 0;
   std::uint64_t last_octomap_hash_ = 0;
@@ -337,6 +347,10 @@ private:
   int64_t grid_dim_x_, grid_dim_y_, grid_dim_z_;
   std::vector<bool> traversable_grid_;
   std::vector<uint8_t> preblocked_cost_grid_;  // 0~255 映射 cost 0.0~1.0
+  /** 扁平化占用网格：构建阶段一次填充，后续 isOccupiedGrid 变为 O(1) 连续内存访问，
+   *  替代 octree_->search() 的 O(log n) 树遍历，完美利用 L1/L2 缓存与 SIMD。
+   *  保留 occupancy_cache_ 仅用于 rebuildDerivedLayers 中按列遍历占用体素。 */
+  std::vector<uint8_t> occupied_grid_;
 
   // A* 固定内存（构建时分配，规划时重用）
   std::vector<uint16_t> g_score_;  // 定点数，精度 0.1，范围 0~6553.5
@@ -359,6 +373,22 @@ private:
     const int64_t lin = gridLinear(idx);
     return lin >= 0 && lin < static_cast<int64_t>(traversable_grid_.size()) && traversable_grid_[lin];
   }
+
+  /** 扁平化占用查询：O(1) 连续内存索引访问，替代 octree_->search() 的树遍历。
+   *  供构建阶段热路径（isCellTraversable / hasGroundSupport）使用。
+   *  当 occupied_grid_ 未构建（如缓存加载路径）时返回 false，由调用方回退。 */
+  inline bool isOccupiedGrid(const GridIndex & idx) const {
+    if (idx.x < grid_min_.x || idx.x > grid_max_.x ||
+        idx.y < grid_min_.y || idx.y > grid_max_.y ||
+        idx.z < grid_min_.z || idx.z > grid_max_.z) {
+      return false;
+    }
+    const int64_t lin = gridLinear(idx);
+    return lin >= 0 && lin < static_cast<int64_t>(occupied_grid_.size()) && occupied_grid_[lin] != 0;
+  }
+
+  /** occupied_grid_ 是否已构建（可供热路径直接使用） */
+  inline bool hasOccupiedGrid() const { return !occupied_grid_.empty(); }
 
   inline double getPreblockedCostGrid(const GridIndex & idx) const {
     if (idx.x < grid_min_.x || idx.x > grid_max_.x ||

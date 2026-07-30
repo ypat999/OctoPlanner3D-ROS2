@@ -5,6 +5,121 @@
 #include <deque>
 #include <omp.h>
 
+// ============================================================================
+// Felzenszwalb 3D 欧氏距离变换 (EDT) —— 严格 O(N) 线性时间
+// 用于替代 rebuildPreblockedCostmap 中"逐 preblocked cell 膨胀邻居"的 O(N·R³) 循环。
+// 算法：对每个轴做一次 1D EDT（抛物线下包络），3 次分离即得 3D 平方距离场。
+// 参考：Felzenszwalb & Huttenlocher, "Distance Transforms of Sampled Functions",
+//       Theory of Computing, Vol. 8, No. 19, 2012.
+// ============================================================================
+namespace
+{
+
+// 足够大的"无穷远"值：平方后不溢出 float (max≈3.4e38)
+constexpr float EDT_INF = 1e15f;
+
+/** 1D EDT（Felzenszwalb 抛物线下包络算法），原地修改 f。
+ *  f[i] 输入：种子点代价（seed=0，非seed=EDT_INF）
+ *  f[i] 输出：到最近 seed 的平方距离
+ *  v, z 为工作缓冲区，长度分别为 n 和 n+1（由调用方预分配，避免循环内反复申请） */
+inline void edt1D(float * f, int n, int * v, float * z)
+{
+    if (n <= 0) return;
+
+    int k = 0;
+    v[0] = 0;
+    z[0] = -EDT_INF;
+    z[1] = +EDT_INF;
+
+    // 第一遍：构建抛物线下包络
+    for (int q = 1; q < n; ++q) {
+        // 抛物线 q 与当前包络的交点 s
+        float s = ((f[q] + static_cast<float>(q * q)) -
+                   (f[v[k]] + static_cast<float>(v[k] * v[k]))) /
+                  (2.0f * static_cast<float>(q - v[k]));
+        // 弹出被 q 完全支配的抛物线
+        while (s <= z[k] && k > 0) {
+            --k;
+            s = ((f[q] + static_cast<float>(q * q)) -
+                 (f[v[k]] + static_cast<float>(v[k] * v[k]))) /
+                (2.0f * static_cast<float>(q - v[k]));
+        }
+        ++k;
+        v[k] = q;
+        z[k] = s;
+        z[k + 1] = +EDT_INF;
+    }
+
+    // 第二遍：查询每个采样点的最近抛物线
+    k = 0;
+    for (int q = 0; q < n; ++q) {
+        while (z[k + 1] < static_cast<float>(q)) ++k;
+        const float dist = static_cast<float>(q - v[k]);
+        f[q] = dist * dist + f[v[k]];
+    }
+}
+
+/** 3D EDT：对 dist_sq 沿 X/Y/Z 三轴各做一次 1D EDT（分离性原理）。
+ *  内存布局：(x*dim_y + y)*dim_z + z，即 z 最内层连续。
+ *  并行：每个 (y,z) 或 (x,z) 或 (x,y) 平面独立，OpenMP 并行处理。
+ *  注意：每条线的 1D EDT 是串行的，但线间可并行。 */
+void edt3D(float * dist_sq, int64_t dim_x, int64_t dim_y, int64_t dim_z, int num_threads)
+{
+    const int nt = (num_threads > 0) ? num_threads : 0;
+
+    // --- 沿 X 轴：固定 (y,z)，扫一条 x 线（stride = dim_y * dim_z） ---
+    const int64_t stride_x = dim_y * dim_z;
+    #pragma omp parallel for num_threads(nt) schedule(static) if(nt != 1)
+    for (int64_t yz = 0; yz < dim_y * dim_z; ++yz) {
+        const int64_t y = yz / dim_z;
+        const int64_t z = yz % dim_z;
+        // 线程局部工作缓冲区（避免反复分配）
+        std::vector<int> v(dim_x);
+        std::vector<float> z_buf(dim_x + 1);
+        std::vector<float> row(dim_x);
+        const int64_t base = (0 * dim_y + y) * dim_z + z;
+        for (int x = 0; x < dim_x; ++x) {
+            row[x] = dist_sq[base + x * stride_x];
+        }
+        edt1D(row.data(), static_cast<int>(dim_x), v.data(), z_buf.data());
+        for (int x = 0; x < dim_x; ++x) {
+            dist_sq[base + x * stride_x] = row[x];
+        }
+    }
+
+    // --- 沿 Y 轴：固定 (x,z)，扫一条 y 线（stride = dim_z） ---
+    const int64_t stride_y = dim_z;
+    #pragma omp parallel for num_threads(nt) schedule(static) if(nt != 1)
+    for (int64_t xz = 0; xz < dim_x * dim_z; ++xz) {
+        const int64_t x = xz / dim_z;
+        const int64_t z = xz % dim_z;
+        std::vector<int> v(dim_y);
+        std::vector<float> z_buf(dim_y + 1);
+        std::vector<float> row(dim_y);
+        const int64_t base = (x * dim_y + 0) * dim_z + z;
+        for (int y = 0; y < dim_y; ++y) {
+            row[y] = dist_sq[base + y * stride_y];
+        }
+        edt1D(row.data(), static_cast<int>(dim_y), v.data(), z_buf.data());
+        for (int y = 0; y < dim_y; ++y) {
+            dist_sq[base + y * stride_y] = row[y];
+        }
+    }
+
+    // --- 沿 Z 轴：固定 (x,y)，扫一条 z 线（stride = 1，连续内存，最快） ---
+    #pragma omp parallel for num_threads(nt) schedule(static) if(nt != 1)
+    for (int64_t xy = 0; xy < dim_x * dim_y; ++xy) {
+        const int64_t x = xy / dim_y;
+        const int64_t y = xy % dim_y;
+        std::vector<int> v(dim_z);
+        std::vector<float> z_buf(dim_z + 1);
+        const int64_t base = (x * dim_y + y) * dim_z + 0;
+        edt1D(&dist_sq[base], static_cast<int>(dim_z), v.data(), z_buf.data());
+    }
+}
+
+}  // namespace
+
 namespace global_planner
 {
 
@@ -36,6 +151,7 @@ namespace global_planner
 
         octree_ = map;
         map_ready_ = true;
+        resetGlobalTimer();
         cacheMetricBounds();
         buildOccupancyCache();
         rebuildPreblockedCells();
@@ -164,7 +280,7 @@ namespace global_planner
         }
 
         int iters = 0;
-        const clock_t plan_start = clock();
+        resetGlobalTimer();
         const int log_interval = std::max(1, max_iterations / 20);
         int next_log_iter = log_interval;
 
@@ -214,7 +330,7 @@ namespace global_planner
                 }
                 std::reverse(path.begin(), path.end());
 
-                const double elapsed = (clock() - plan_start) / static_cast<double>(CLOCKS_PER_SEC);
+                const double elapsed = elapsedSec();
                 std::cout << "  A* planning: path found in " << iters << " iterations (" << path.size() << " waypoints, " << elapsed << " s)" << std::endl;
 
                 planner_results_.clear();
@@ -232,7 +348,7 @@ namespace global_planner
             }
 
             if (iters >= next_log_iter) {
-                const double elapsed = (clock() - plan_start) / static_cast<double>(CLOCKS_PER_SEC);
+                const double elapsed = elapsedSec();
                 const auto cur_world = gridToWorld(cur_idx);
                 const double dist_to_goal = std::sqrt(
                     static_cast<double>((cur_idx.x - goal.x) * (cur_idx.x - goal.x) +
@@ -343,7 +459,7 @@ namespace global_planner
             }
         }
 
-        const double elapsed = (clock() - plan_start) / static_cast<double>(CLOCKS_PER_SEC);
+        const double elapsed = elapsedSec();
         int closed_count = 0;
         for (bool b : closed_set_) if (b) closed_count++;
         std::cout << "  A* planning: FAILED after " << iters << " / " << max_iterations << " iterations (" << elapsed << " s), open=" << open_set.size() << ", closed=" << closed_count << std::endl;
@@ -484,15 +600,19 @@ namespace global_planner
         }
         }
 
-        const octomap::point3d center = gridToWorld(idx);
         const double r = octree_->getResolution();
         const int n = std::max(1, static_cast<int>(std::ceil(robot_radius / r)));
         const double radius_sq = robot_radius * robot_radius;
+
+        // 扁平占用数组可用时走 O(1) 整数索引路径；否则回退到 octree_->search
+        const bool use_flat = hasOccupiedGrid();
 
         // Collision check for vehicle body volume (same height and above),
         // while allowing occupied support cells below. Apply the same footprint
         // rule to preblocked cells so a cell is rejected if the vehicle radius
         // overlaps any preblocked voxel.
+        // 注：nearby_idx = idx + (dx,dy,dz)。因 center=(idx+0.5)*r，p=center+off*r=(idx+0.5+off)*r，
+        //     worldToGrid(p)=floor(idx+0.5+off)=idx+off（整数+0.5 下取整=整数），故省去 point3d 构造与 worldToGrid。
         for (int dx = -n; dx <= n; ++dx) {
         for (int dy = -n; dy <= n; ++dy) {
             for (int dz = 0; dz <= n; ++dz) {
@@ -503,16 +623,13 @@ namespace global_planner
             if (dist_sq > radius_sq) {
                 continue;
             }
-            const octomap::point3d p(
-                center.x() + static_cast<float>(dx * r),
-                center.y() + static_cast<float>(dy * r),
-                center.z() + static_cast<float>(dz * r));
-            const GridIndex nearby_idx = worldToGrid(p.x(), p.y(), p.z());
+            const GridIndex nearby_idx{idx.x + dx, idx.y + dy, idx.z + dz};
             if (preblocked_cells_.find(nearby_idx) != preblocked_cells_.end()) {
                 return false;
             }
-            const octomap::OcTreeNode * node = octree_->search(p);
-            if (node && octree_->isNodeOccupied(node)) {
+            // 扁平数组 O(1) 连续内存查询替代 octree_->search(p) 的 O(log n) 树遍历
+            const bool occupied = use_flat ? isOccupiedGrid(nearby_idx) : isOccupiedCell(nearby_idx);
+            if (occupied) {
                 return false;
             }
             }
@@ -523,26 +640,21 @@ namespace global_planner
 
     bool GlobalPlanner::hasGroundSupport(const GridIndex & idx, bool strict_direct_ground_support, int support_xy_radius_cells,int support_depth_cells) const
     {
+        // 扁平数组可用时走 O(1) 整数边界检查路径（无 gridToWorld 坐标转换）；
+        // 否则回退到 isOccupiedCell（含 octree_->search 退化路径）
+        const bool use_flat = hasOccupiedGrid();
+        auto is_occ = [&](const GridIndex & g) -> bool {
+            return use_flat ? isOccupiedGrid(g) : isOccupiedCell(g);
+        };
+
         if (strict_direct_ground_support) {
-        GridIndex below{idx.x, idx.y, idx.z - 1};
-        if (!isInsideMetricBounds(below)) {
-            return false;
-        }
-        const auto p = gridToWorld(below);
-        const octomap::OcTreeNode * node = octree_->search(p);
-        return node && octree_->isNodeOccupied(node);
+            return is_occ(GridIndex{idx.x, idx.y, idx.z - 1});
         }
 
         for (int dz = 1; dz <= std::max(1, support_depth_cells); ++dz) {
         for (int dx = -support_xy_radius_cells; dx <= support_xy_radius_cells; ++dx) {
             for (int dy = -support_xy_radius_cells; dy <= support_xy_radius_cells; ++dy) {
-            GridIndex below{idx.x + dx, idx.y + dy, idx.z - dz};
-            if (!isInsideMetricBounds(below)) {
-                continue;
-            }
-            const auto p = gridToWorld(below);
-            const octomap::OcTreeNode * node = octree_->search(p);
-            if (node && octree_->isNodeOccupied(node)) {
+            if (is_occ(GridIndex{idx.x + dx, idx.y + dy, idx.z - dz})) {
                 return true;
             }
             }
@@ -558,7 +670,6 @@ namespace global_planner
         return;
         }
 
-        const clock_t build_start = clock();
         const int nt = (num_threads_ > 0) ? num_threads_ : 0;
 
         // === Phase 1: 收集所有被占用的叶子节点位置（串行，快） ===
@@ -576,7 +687,7 @@ namespace global_planner
         }
         std::cout << "  Preblocked cells: collected " << occupied.size()
                   << " occupied leaf nodes (" << skipped << " free, "
-                  << ((clock() - build_start) / static_cast<double>(CLOCKS_PER_SEC)) << " s)" << std::endl;
+                  << elapsedSec() << " s)" << std::endl;
 
         // === Phase 2: 并行生成候选体素 ===
         const size_t occ_size = occupied.size();
@@ -612,7 +723,7 @@ namespace global_planner
                         std::cout << "  Preblocked cells: generating " << pct << "% ("
                                   << done << " / " << occ_size << " occ, "
                                   << total_cand << " candidates, "
-                                  << ((clock() - build_start) / static_cast<double>(CLOCKS_PER_SEC))
+                                  << elapsedSec()
                                   << " s)" << std::endl;
                         next_log_pct = pct + 10;
                         if (next_log_pct > 100) next_log_pct = 100;
@@ -631,13 +742,13 @@ namespace global_planner
         }
         std::cout << "  Preblocked cells: merged " << candidates.size()
                   << " unique candidates from " << occ_size << " occupied ("
-                  << ((clock() - build_start) / static_cast<double>(CLOCKS_PER_SEC)) << " s)" << std::endl;
+                  << elapsedSec() << " s)" << std::endl;
 
         // === Phase 3: 并行过滤候选体素 ===
         const int64_t cand_total = static_cast<int64_t>(candidates.size());
         if (cand_total == 0) {
             std::cout << "  Preblocked cells: done (0 candidates, "
-                      << ((clock() - build_start) / static_cast<double>(CLOCKS_PER_SEC)) << " s)" << std::endl;
+                      << elapsedSec() << " s)" << std::endl;
             return;
         }
 
@@ -689,7 +800,7 @@ namespace global_planner
                         std::cout << "  Preblocked cells: filtering " << pct << "% ("
                                   << done << " / " << cand_total << " candidates, "
                                   << total_pb << " preblocked, "
-                                  << ((clock() - build_start) / static_cast<double>(CLOCKS_PER_SEC))
+                                  << elapsedSec()
                                   << " s)" << std::endl;
                         next_log_pct = pct + 10;
                         if (next_log_pct > 100) next_log_pct = 100;
@@ -712,7 +823,7 @@ namespace global_planner
 
         std::cout << "  Preblocked cells: done ("
                   << preblocked_cells_.size() << " preblocked, "
-                  << ((clock() - build_start) / static_cast<double>(CLOCKS_PER_SEC)) << " s)" << std::endl;
+                  << elapsedSec() << " s)" << std::endl;
         // publishPreblockedCellsMarker();
     }
 
@@ -773,8 +884,6 @@ namespace global_planner
         const double robot_radius = robot_radius_;
         const bool lowest_traversable_only = lowest_traversable_only_;
 
-        const clock_t build_start = clock();
-
         // 使用缓存的 grid_min_/max_，而不是重新调用 octree_->getMetricMin/Max()
         // 确保 rebuildDerivedLayers 和 buildTraversableGrid 使用一致的网格边界
         const GridIndex min_idx = grid_min_;
@@ -830,7 +939,7 @@ namespace global_planner
                 if (pct >= next_log_pct) {
 #pragma omp critical
                     if (pct >= next_log_pct) {
-                        std::cout << "  Traversable layer: " << pct << "% (" << static_cast<long long>(done) << " / " << static_cast<long long>(total_xy) << " columns, " << traversable_cells_.size() << " traversable, " << ((clock() - build_start) / static_cast<double>(CLOCKS_PER_SEC)) << " s)" << std::endl;
+                        std::cout << "  Traversable layer: " << pct << "% (" << static_cast<long long>(done) << " / " << static_cast<long long>(total_xy) << " columns, " << traversable_cells_.size() << " traversable, " << elapsedSec() << " s)" << std::endl;
                         next_log_pct = pct + 10;
                         if (next_log_pct > 100) next_log_pct = 100;
                     }
@@ -883,14 +992,14 @@ namespace global_planner
             if (pct >= next_log_pct) {
 #pragma omp critical
                 if (pct >= next_log_pct) {
-                    std::cout << "  Traversable layer: " << pct << "% (" << static_cast<long long>(done) << " / " << static_cast<long long>(total_xy) << " columns, " << traversable_cells_.size() << " traversable, " << ((clock() - build_start) / static_cast<double>(CLOCKS_PER_SEC)) << " s)" << std::endl;
+                    std::cout << "  Traversable layer: " << pct << "% (" << static_cast<long long>(done) << " / " << static_cast<long long>(total_xy) << " columns, " << traversable_cells_.size() << " traversable, " << elapsedSec() << " s)" << std::endl;
                     next_log_pct = pct + 10;
                     if (next_log_pct > 100) next_log_pct = 100;
                 }
             }
         }
 
-        std::cout << "  Traversable layer: 100% (" << static_cast<long long>(total_xy) << " / " << static_cast<long long>(total_xy) << " columns, " << traversable_cells_.size() << " traversable, " << ((clock() - build_start) / static_cast<double>(CLOCKS_PER_SEC)) << " s)" << std::endl;
+        std::cout << "  Traversable layer: 100% (" << static_cast<long long>(total_xy) << " / " << static_cast<long long>(total_xy) << " columns, " << traversable_cells_.size() << " traversable, " << elapsedSec() << " s)" << std::endl;
 
         // publishCellSetMarker(
         // traversable_cells_, traversable_marker_pub_, "traversable_cells", 0.20F, 0.95F, 0.55F,
@@ -901,7 +1010,6 @@ namespace global_planner
         if (!octree_) {
             return;
         }
-        const clock_t build_start = clock();
 
         // 使用缓存的 metric bounds，而不是重新调用 octree_->getMetricMin/Max()
         // 避免 OctoMap 内部状态变化导致网格维度不一致
@@ -947,7 +1055,7 @@ namespace global_planner
 
         std::cout << "  Traversable grid: built " << grid_dim_x_ << "x" << grid_dim_y_ << "x" << grid_dim_z_
                   << " = " << grid_size << " cells in "
-                  << ((clock() - build_start) / static_cast<double>(CLOCKS_PER_SEC)) << " s" << std::endl;
+                  << elapsedSec() << " s" << std::endl;
 
         // 预分配 A* 固定内存（规划时重用，避免临时分配）
         g_score_.resize(grid_size, G_SCORE_INF);
@@ -980,6 +1088,10 @@ namespace global_planner
         metric_max_ = PointPose{max_x, max_y, max_z};
         grid_min_ = worldToGrid(min_x, min_y, min_z);
         grid_max_ = worldToGrid(max_x, max_y, max_z);
+        // 提前计算网格维度，使 buildOccupancyCache 可用 gridLinear 构建扁平 occupied_grid_
+        grid_dim_x_ = static_cast<int64_t>(grid_max_.x - grid_min_.x + 1);
+        grid_dim_y_ = static_cast<int64_t>(grid_max_.y - grid_min_.y + 1);
+        grid_dim_z_ = static_cast<int64_t>(grid_max_.z - grid_min_.z + 1);
         std::cout << "  [Debug] OctoMap metric bounds: [" << min_x << ", " << min_y << ", " << min_z << "] to ["
                   << max_x << ", " << max_y << ", " << max_z << "]" << std::endl;
         std::cout << "  [Debug] Grid bounds: [" << grid_min_.x << ", " << grid_min_.y << ", " << grid_min_.z << "] to ["
@@ -994,7 +1106,11 @@ namespace global_planner
         if (!isInsideMetricBounds(idx)) {
         return false;
         }
-        // 若已有占用缓存，使用 O(1) 哈希查询
+        // 优先使用扁平化数组：O(1) 连续内存访问，缓存友好
+        if (!occupied_grid_.empty()) {
+            return isOccupiedGrid(idx);
+        }
+        // 退化到哈希缓存
         if (!occupancy_cache_.empty()) {
             return occupancy_cache_.count(idx) > 0;
         }
@@ -1010,12 +1126,30 @@ namespace global_planner
         if (!octree_) {
             return;
         }
-        const clock_t build_start = clock();
 
         size_t occupied_leaves = 0, expanded_cells = 0;
 
         const double res = octree_->getResolution();
         const double eps = res * 1e-6;
+
+        // === 同步构建扁平化 occupied_grid_：一次遍历填充连续数组，
+        //     后续 isOccupiedGrid() 变为 O(1) 缓存友好访问，替代 octree_->search() ===
+        const int64_t grid_size = grid_dim_x_ * grid_dim_y_ * grid_dim_z_;
+        if (grid_size <= 0 || grid_size > 2000000000LL) {
+            std::cout << "  Occupancy cache: grid too large (" << grid_size << "), skipping flat grid." << std::endl;
+            occupied_grid_.clear();
+            return;
+        }
+        occupied_grid_.assign(static_cast<size_t>(grid_size), 0);
+
+        // 同时写入哈希集（供 rebuildDerivedLayers 按列遍历占用体素）与扁平数组（供热路径 O(1) 查询）
+        auto mark_occupied = [this](const GridIndex & gi) {
+            occupancy_cache_.insert(gi);
+            const int64_t lin = gridLinear(gi);
+            if (lin >= 0 && lin < static_cast<int64_t>(occupied_grid_.size())) {
+                occupied_grid_[static_cast<size_t>(lin)] = 1;
+            }
+        };
 
         for (auto it = octree_->begin_leafs(); it != octree_->end_leafs(); ++it) {
             if (!octree_->isNodeOccupied(*it)) continue;
@@ -1025,7 +1159,7 @@ namespace global_planner
             if (size <= res * 1.01) {
                 // 细叶子：直接映射单个格子
                 GridIndex gi = worldToGrid(it.getX(), it.getY(), it.getZ());
-                occupancy_cache_.insert(gi);
+                mark_occupied(gi);
             } else {
                 // 粗叶子：展开为全部被覆盖的细格子
                 double half = size * 0.5;
@@ -1035,8 +1169,7 @@ namespace global_planner
                 for (int gx = lo.x; gx <= hi.x; ++gx) {
                     for (int gy = lo.y; gy <= hi.y; ++gy) {
                         for (int gz = lo.z; gz <= hi.z; ++gz) {
-                            GridIndex gi{gx, gy, gz};
-                            occupancy_cache_.insert(gi);
+                            mark_occupied(GridIndex{gx, gy, gz});
                             ++expanded_cells;
                         }
                     }
@@ -1050,7 +1183,7 @@ namespace global_planner
             std::cout << " (" << expanded_cells << " from coarse leaf expansion)";
         }
         std::cout << " in "
-                  << ((clock() - build_start) / static_cast<double>(CLOCKS_PER_SEC))
+                  << elapsedSec()
                   << " s" << std::endl;
     }
 
@@ -1284,6 +1417,7 @@ namespace global_planner
 
         octree_ = map;
         map_ready_ = true;
+        resetGlobalTimer();
         cacheMetricBounds();
 
         if (loadPlanningCache(cache_path)) {
@@ -1314,18 +1448,17 @@ namespace global_planner
 
         const int radius_cells = std::max(
         1, static_cast<int>(preblocked_costmap_radius_cells_));
-        const double denom = static_cast<double>(radius_cells) + 1.0;
+        const double res = octree_->getResolution();
+        const double inscribed_cells = robot_radius_ / res;
+        const double inflation_cells = static_cast<double>(radius_cells);
+        const double inflation_sq = inflation_cells * inflation_cells;
 
-        const clock_t build_start = clock();
         const size_t total_cells = preblocked_cells_.size();
         const int nt = (num_threads_ > 0) ? num_threads_ : 0;
         const int num_threads = nt > 0 ? nt : omp_get_max_threads();
-        std::cout << "  Preblocked costmap: spreading " << total_cells << " cells, radius " << radius_cells << ", " << num_threads << " thread(s)..." << std::endl;
+        std::cout << "  Preblocked costmap (EDT): seeding " << total_cells << " cells, radius " << radius_cells
+                  << ", " << num_threads << " thread(s)..." << std::endl;
 
-        // 将 preblocked_cells_ 转为 vector 以便 OpenMP 随机访问
-        std::vector<GridIndex> pb_vec(preblocked_cells_.begin(), preblocked_cells_.end());
-
-        // === 构建密集三维布尔网格（O(1) 无哈希查找，替代 unordered_set） ===
         const GridIndex gmin = grid_min_;
         const GridIndex gmax = grid_max_;
         const int64_t dim_x = static_cast<int64_t>(gmax.x - gmin.x + 1);
@@ -1344,127 +1477,83 @@ namespace global_planner
                     static_cast<int64_t>(idx.z - gmin.z);
         };
 
+        // === 1. 初始化距离场：preblocked cells = 0 (seed)，其余 = EDT_INF ===
+        std::vector<float> dist_sq(static_cast<size_t>(grid_size), EDT_INF);
+        for (const auto & c : preblocked_cells_) {
+            const int64_t lin = grid_linear(c);
+            if (lin >= 0 && lin < grid_size) {
+                dist_sq[static_cast<size_t>(lin)] = 0.0f;
+            }
+        }
+        std::cout << "  Preblocked costmap (EDT): seed grid (" << dim_x << "x" << dim_y << "x" << dim_z
+                  << " = " << grid_size << " cells, " << total_cells << " seeds) in "
+                  << elapsedSec() << " s" << std::endl;
+
+        // === 2. 3D EDT：O(N) 计算每个体素到最近 preblocked cell 的平方距离 ===
+        edt3D(dist_sq.data(), dim_x, dim_y, dim_z, nt);
+        std::cout << "  Preblocked costmap (EDT): distance transform done in "
+                  << elapsedSec() << " s" << std::endl;
+
+        // === 3. 构建布尔过滤网格（traversable / preblocked） ===
         std::vector<bool> traversable_grid(grid_size, false);
         std::vector<bool> preblocked_grid(grid_size, false);
         for (const auto & c : traversable_cells_) {
-            if (isInsideMetricBounds(c)) {
-                traversable_grid[grid_linear(c)] = true;
+            const int64_t lin = grid_linear(c);
+            if (lin >= 0 && lin < grid_size) {
+                traversable_grid[lin] = true;
             }
         }
         for (const auto & c : preblocked_cells_) {
-            if (isInsideMetricBounds(c)) {
-                preblocked_grid[grid_linear(c)] = true;
-            }
-        }
-        std::cout << "  Preblocked costmap: dense grid built (" << dim_x << "x" << dim_y << "x" << dim_z
-                  << " = " << grid_size << " cells) in "
-                  << ((clock() - build_start) / static_cast<double>(CLOCKS_PER_SEC)) << " s" << std::endl;
-
-        // 预计算邻居偏移和距离（避免循环内 sqrt）
-        struct NeighborInfo { GridIndex off; double dist; };
-        std::vector<NeighborInfo> neighbor_infos;
-        neighbor_infos.reserve(static_cast<size_t>((2 * radius_cells + 1) * (2 * radius_cells + 1) * (2 * radius_cells + 1)));
-        for (int dx = -radius_cells; dx <= radius_cells; ++dx) {
-            for (int dy = -radius_cells; dy <= radius_cells; ++dy) {
-                for (int dz = -radius_cells; dz <= radius_cells; ++dz) {
-                    if (dx == 0 && dy == 0 && dz == 0) continue;
-                    const double dist_sq = static_cast<double>(dx * dx + dy * dy + dz * dz);
-                    const double dist = std::sqrt(dist_sq);
-                    if (dist <= static_cast<double>(radius_cells)) {
-                        neighbor_infos.push_back({{dx, dy, dz}, dist});
-                    }
-                }
+            const int64_t lin = grid_linear(c);
+            if (lin >= 0 && lin < grid_size) {
+                preblocked_grid[lin] = true;
             }
         }
 
-        // 线程局部 costmap 向量
-        std::vector<std::unordered_map<GridIndex, double, GridIndexHash>> local_costmaps(num_threads);
+        // === 4. 距离 → 代价转换，填充 preblocked_costmap_ ===
+        // 仅对 traversable && !preblocked && d <= inflation_cells 的格子计算代价。
+        // 跳过 cost < 1/255 的格子（在 uint8_t 网格中四舍五入为 0，无意义）。
+        // 语义等价：原算法取所有 preblocked 邻居中的最大代价 = 取最近 preblocked 的距离代价。
+        const double cost_threshold = 1.0 / 255.0;
+        const double inv_span = (inflation_cells > inscribed_cells)
+            ? 1.0 / (inflation_cells - inscribed_cells) : 0.0;
 
-        std::atomic<int64_t> processed{0};
-        int next_log_pct = 10;
+        preblocked_costmap_.reserve(total_cells * 4);
 
-#pragma omp parallel num_threads(nt) if(nt != 1)
-        {
-            const int tid = omp_get_thread_num();
-            auto & my_costmap = local_costmaps[tid];
-            my_costmap.reserve(total_cells / num_threads);
-
-#pragma omp for schedule(dynamic, 32)
-            for (int64_t i = 0; i < static_cast<int64_t>(pb_vec.size()); ++i) {
-                const auto & c = pb_vec[static_cast<size_t>(i)];
-                const int64_t base_lin = grid_linear(c);
-
-                for (const auto & ni : neighbor_infos) {
-                    const GridIndex n{c.x + ni.off.x, c.y + ni.off.y, c.z + ni.off.z};
-                    // O(1) 整数边界检查，替代昂贵的 isInsideMetricBounds
-                    if (n.x < gmin.x || n.x > gmax.x ||
-                        n.y < gmin.y || n.y > gmax.y ||
-                        n.z < gmin.z || n.z > gmax.z) {
-                        continue;
-                    }
-                    const int64_t n_lin = base_lin +
-                        ni.off.x * dim_y * dim_z +
-                        ni.off.y * dim_z +
-                        ni.off.z;
-                    if (!traversable_grid[n_lin]) {
-                        continue;
-                    }
-                    if (preblocked_grid[n_lin]) {
-                        continue;
-                    }
-                    // Nav2-style exponential inflation（用预计算的距离）
-                    const double d = ni.dist;
-                    double cst = 0.0;
-                    const double res = octree_->getResolution();
-                    const double inscribed_cells = robot_radius_ / res;
-                    const double inflation_cells = static_cast<double>(radius_cells);
-                    if (d <= inscribed_cells) {
-                        cst = 1.0;  // inscribed radius: max cost
-                    } else if (d <= inflation_cells) {
-                        // exponential decay: exp(-factor * normalized_distance)
-                        const double normalized = (d - inscribed_cells) / (inflation_cells - inscribed_cells);
-                        cst = std::exp(-cost_scaling_factor_ * normalized);
-                    }
-                    auto it = my_costmap.find(n);
-                    if (it == my_costmap.end() || cst > it->second) {
-                        my_costmap[n] = cst;
-                    }
-                }
-
-                const int64_t done = processed.fetch_add(1) + 1;
-                const int pct = static_cast<int>(done * 100LL / static_cast<int64_t>(total_cells));
-                if (pct >= next_log_pct) {
-#pragma omp critical
-                    if (pct >= next_log_pct) {
-                        std::cout << "  Preblocked costmap: " << pct << "% ("
-                                  << static_cast<long long>(done) << " / " << total_cells
-                                  << " cells, "
-                                  << ((clock() - build_start) / static_cast<double>(CLOCKS_PER_SEC))
-                                  << " s)" << std::endl;
-                        next_log_pct = pct + 10;
-                        if (next_log_pct > 100) next_log_pct = 100;
-                    }
-                }
+        for (int64_t lin = 0; lin < grid_size; ++lin) {
+            if (!traversable_grid[lin] || preblocked_grid[lin]) {
+                continue;
             }
+            const float dsq = dist_sq[static_cast<size_t>(lin)];
+            if (dsq >= inflation_sq) {
+                continue;  // 超出膨胀半径，cost = 0
+            }
+            const double d = std::sqrt(static_cast<double>(dsq));
+            double cst;
+            if (d <= inscribed_cells) {
+                cst = 1.0;  // inscribed radius: max cost
+            } else {
+                const double normalized = (d - inscribed_cells) * inv_span;
+                cst = std::exp(-cost_scaling_factor_ * normalized);
+            }
+            if (cst < cost_threshold) {
+                continue;
+            }
+            // 从线性索引反推 GridIndex
+            const int64_t z_off = lin % dim_z;
+            const int64_t rem = lin / dim_z;
+            const int64_t y_off = rem % dim_y;
+            const int64_t x_off = rem / dim_y;
+            const GridIndex idx{
+                static_cast<int>(x_off + gmin.x),
+                static_cast<int>(y_off + gmin.y),
+                static_cast<int>(z_off + gmin.z)};
+            preblocked_costmap_[idx] = cst;
         }
 
-        // 合并局部结果到全局 costmap（取最大值）
-        const clock_t merge_start = clock();
-        for (const auto & lc : local_costmaps) {
-            for (const auto & entry : lc) {
-                auto it = preblocked_costmap_.find(entry.first);
-                if (it == preblocked_costmap_.end() || entry.second > it->second) {
-                    preblocked_costmap_[entry.first] = entry.second;
-                }
-            }
-        }
-        std::cout << "  Preblocked costmap: merged " << preblocked_costmap_.size()
-                  << " entries in " << ((clock() - merge_start) / static_cast<double>(CLOCKS_PER_SEC))
-                  << " s" << std::endl;
-
-        std::cout << "  Preblocked costmap: 100% done ("
+        std::cout << "  Preblocked costmap (EDT): 100% done ("
                   << preblocked_costmap_.size() << " costmap entries, "
-                  << ((clock() - build_start) / static_cast<double>(CLOCKS_PER_SEC)) << " s)" << std::endl;
+                  << elapsedSec() << " s)" << std::endl;
     }
 
     // RCLCPP_INFO(
