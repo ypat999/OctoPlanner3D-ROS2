@@ -50,18 +50,19 @@ struct GridIndexHash
   }
 };
 
+// A* 队列节点：线性索引 + f 值（g 值从 g_score 查询，不重复存储）
 struct QueueNode
 {
-  GridIndex idx;
-  double f;
-  double g;
+  int64_t lin;  // 线性索引
+  float f;      // f = g + h
 };
+// 存储大小：16 字节（vs 原 QueueNode 32 字节）
 
 struct QueueNodeCompare
 {
   bool operator()(const QueueNode & a, const QueueNode & b) const
   {
-    return a.f > b.f;
+    return a.f > b.f;  // 最小堆
   }
 };
 
@@ -125,6 +126,9 @@ public:
    *  说明该对角格子是噪声"桥梁"，用于绕过高度变化（0=禁用）
    *  典型场景：斜对角 cell 与本 cell 同高，但正前/左右 cell 低一格 */
   void setDiagonalBridgeWeight(double w) { diagonal_bridge_weight_ = w; }
+  /** 设置阶跃方向变化惩罚：进方向有 z 分量但出方向没有，或反之（0=禁用）
+   *  用于强制要求跨越台阶时与台阶同方向，避免斜着上下台阶 */
+  void setStepDirChangeWeight(double w) { step_dir_change_weight_ = w; }
 
   /** 对规划结果执行路径平滑 */
   void smoothPath();
@@ -239,6 +243,13 @@ private:
    * @param window_radius 滑动窗口半径（每侧邻居数）
    */
   void smoothZStairSteps(std::vector<PointPose> & path, int window_radius) const;
+  /**
+   * @brief 台阶方向对齐延伸：检测路径中的台阶位置，延伸前后路径使其保持同方向
+   *        避免路径跟踪时切线导致依然斜着上下台阶
+   * @param path 路径点（原地修改）
+   * @param min_z_diff 最小高度差判定为台阶（米）
+   */
+  void extendStairAlignment(std::vector<PointPose> & path, double min_z_diff) const;
   /** 线段碰撞检查：用 3D DDA 遍历线段穿过的所有体素，任一体素不可通行则返回 false */
   bool isSegmentTraversable(const PointPose & a, const PointPose & b) const;
   /** 代价场查询（供平滑优化）：非可通行/越界格返回 1.0，可通行格返回预阻塞代价 */
@@ -289,6 +300,7 @@ private:
   // ===== A* 方向一致性参数 =====
   double dir_change_weight_ = 1.5;           // 方向变化惩罚权重（0=禁用）
   double diagonal_bridge_weight_ = 5.0;      // 对角线跨越惩罚（0=禁用）
+  double step_dir_change_weight_ = 3.0;      // 阶跃方向变化惩罚（0=禁用）
 
   bool map_ready_ = false;
   bool has_start_ = false;
@@ -324,7 +336,13 @@ private:
   GridIndex grid_min_, grid_max_;
   int64_t grid_dim_x_, grid_dim_y_, grid_dim_z_;
   std::vector<bool> traversable_grid_;
-  std::vector<double> preblocked_cost_grid_;
+  std::vector<uint8_t> preblocked_cost_grid_;  // 0~255 映射 cost 0.0~1.0
+
+  // A* 固定内存（构建时分配，规划时重用）
+  std::vector<uint16_t> g_score_;  // 定点数，精度 0.1，范围 0~6553.5
+  std::vector<int32_t> came_from_;
+  std::vector<bool> closed_set_;
+  static constexpr uint16_t G_SCORE_INF = 65535;  // 定点数 INF
 
   inline int64_t gridLinear(const GridIndex & idx) const {
     return ((static_cast<int64_t>(idx.x - grid_min_.x) * grid_dim_y_ +
@@ -349,7 +367,8 @@ private:
       return 0.0;
     }
     const int64_t lin = gridLinear(idx);
-    return lin >= 0 && lin < static_cast<int64_t>(preblocked_cost_grid_.size()) ? preblocked_cost_grid_[lin] : 0.0;
+    return lin >= 0 && lin < static_cast<int64_t>(preblocked_cost_grid_.size())
+      ? preblocked_cost_grid_[lin] / 255.0 : 0.0;
   }
 };
 

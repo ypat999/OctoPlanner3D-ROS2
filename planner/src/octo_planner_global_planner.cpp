@@ -99,10 +99,13 @@ void OctoPlannerGlobalPlanner::configure(
   // A* 方向一致性参数
   node->declare_parameter(name + ".dir_change_weight", 2.0);
   node->declare_parameter(name + ".diagonal_bridge_weight", 5.0);
+  node->declare_parameter(name + ".step_dir_change_weight", 3.0);
   const double dir_change_weight =
     node->get_parameter(name + ".dir_change_weight").as_double();
   const double diagonal_bridge_weight =
     node->get_parameter(name + ".diagonal_bridge_weight").as_double();
+  const double step_dir_change_weight =
+    node->get_parameter(name + ".step_dir_change_weight").as_double();
 
   // ---- build OctoMap from PCD  ----
   RCLCPP_INFO(logger_, "Building OctoMap from %s ...", input_pcd.c_str());
@@ -147,6 +150,7 @@ void OctoPlannerGlobalPlanner::configure(
   // A* 方向一致性参数
   planner_->setDirChangeWeight(dir_change_weight);
   planner_->setDiagonalBridgeWeight(diagonal_bridge_weight);
+  planner_->setStepDirChangeWeight(step_dir_change_weight);
 
   const std::string cache_path =
     (output_bt.empty() ? input_pcd : output_bt) + "_planning_cache";

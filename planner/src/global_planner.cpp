@@ -2,6 +2,7 @@
 
 #include <iostream>
 #include <atomic>
+#include <deque>
 #include <omp.h>
 
 namespace global_planner
@@ -136,19 +137,19 @@ namespace global_planner
         }
 
         const int64_t grid_size = grid_dim_x_ * grid_dim_y_ * grid_dim_z_;
-        const double INF = 1e20;
 
-        std::vector<double> g_score(grid_size, INF);
-        std::vector<int64_t> came_from(grid_size, -1);
-        std::vector<bool> closed_set(grid_size, false);
+        // 重置 A* 固定内存（已预分配，只需重置值）
+        std::fill(g_score_.begin(), g_score_.end(), G_SCORE_INF);
+        std::fill(came_from_.begin(), came_from_.end(), -1);
+        std::fill(closed_set_.begin(), closed_set_.end(), false);
 
         const int64_t start_lin = gridLinear(start);
-        g_score[start_lin] = 0.0;
+        g_score_[start_lin] = 0;  // 定点数，精度 0.1
 
-        std::priority_queue<QueueNode, std::vector<QueueNode>, QueueNodeCompare> open_set;
+        std::priority_queue<QueueNode, std::deque<QueueNode>, QueueNodeCompare> open_set;
 
         const auto h_start = euclidean(start, goal);
-        open_set.push(QueueNode{start, h_start, 0.0});
+        open_set.push(QueueNode{start_lin, static_cast<float>(h_start)});
 
         std::vector<std::pair<GridIndex, double>> directions;
         directions.reserve(26);
@@ -171,39 +172,53 @@ namespace global_planner
 
         const int64_t goal_lin = gridLinear(goal);
 
-        while (!open_set.empty() && iters < max_iterations) 
+        while (!open_set.empty() && iters < max_iterations)
         {
             const QueueNode current = open_set.top();
             open_set.pop();
             ++iters;
 
-            const int64_t cur_lin = gridLinear(current.idx);
-            if (closed_set[cur_lin]) {
+            const int64_t cur_lin = current.lin;
+            if (closed_set_[cur_lin]) {
                 continue;
             }
-            closed_set[cur_lin] = true;
+            closed_set_[cur_lin] = true;
+
+            // 从线性索引恢复 GridIndex
+            const int64_t cz = cur_lin % grid_dim_z_;
+            const int64_t crem = cur_lin / grid_dim_z_;
+            const int64_t cy = crem % grid_dim_y_;
+            const int64_t cx = crem / grid_dim_y_;
+            const GridIndex cur_idx{
+                static_cast<int>(cx + grid_min_.x),
+                static_cast<int>(cy + grid_min_.y),
+                static_cast<int>(cz + grid_min_.z)};
 
             if (cur_lin == goal_lin) {
                 std::vector<GridIndex> path;
-                GridIndex c = current.idx;
                 int64_t lin = cur_lin;
-                path.push_back(c);
-                while (came_from[lin] >= 0) {
-                    const int64_t parent_lin = came_from[lin];
-                    const int64_t z = parent_lin % grid_dim_z_;
-                    const int64_t rem = parent_lin / grid_dim_z_;
-                    const int64_t y = rem % grid_dim_y_;
-                    const int64_t x = rem / grid_dim_y_;
-                    c = GridIndex{static_cast<int>(x + grid_min_.x), static_cast<int>(y + grid_min_.y), static_cast<int>(z + grid_min_.z)};
-                    path.push_back(c);
+                // 从 came_from 恢复路径
+                path.push_back(cur_idx);
+                while (came_from_[lin] >= 0) {
+                    const int64_t parent_lin = came_from_[lin];
+                    const int64_t pz = parent_lin % grid_dim_z_;
+                    const int64_t prem = parent_lin / grid_dim_z_;
+                    const int64_t py = prem % grid_dim_y_;
+                    const int64_t px = prem / grid_dim_y_;
+                    const GridIndex parent{
+                        static_cast<int>(px + grid_min_.x),
+                        static_cast<int>(py + grid_min_.y),
+                        static_cast<int>(pz + grid_min_.z)};
+                    path.push_back(parent);
                     lin = parent_lin;
                 }
                 std::reverse(path.begin(), path.end());
 
                 const double elapsed = (clock() - plan_start) / static_cast<double>(CLOCKS_PER_SEC);
                 std::cout << "  A* planning: path found in " << iters << " iterations (" << path.size() << " waypoints, " << elapsed << " s)" << std::endl;
+
                 planner_results_.clear();
-                for (std::size_t i = 0; i < path.size(); ++i) 
+                for (std::size_t i = 0; i < path.size(); ++i)
                 {
                     const auto & c = path[i];
                     const auto p = gridToWorld(c);
@@ -218,39 +233,45 @@ namespace global_planner
 
             if (iters >= next_log_iter) {
                 const double elapsed = (clock() - plan_start) / static_cast<double>(CLOCKS_PER_SEC);
-                const auto cur_world = gridToWorld(current.idx);
+                const auto cur_world = gridToWorld(cur_idx);
                 const double dist_to_goal = std::sqrt(
-                    static_cast<double>((current.idx.x - goal.x) * (current.idx.x - goal.x) +
-                                        (current.idx.y - goal.y) * (current.idx.y - goal.y) +
-                                        (current.idx.z - goal.z) * (current.idx.z - goal.z))) * octree_->getResolution();
+                    static_cast<double>((cur_idx.x - goal.x) * (cur_idx.x - goal.x) +
+                                        (cur_idx.y - goal.y) * (cur_idx.y - goal.y) +
+                                        (cur_idx.z - goal.z) * (cur_idx.z - goal.z))) * octree_->getResolution();
                 int closed_count = 0;
-                for (bool b : closed_set) if (b) closed_count++;
-                std::cout << "  A* planning: " << iters << " / " << max_iterations << " iterations (" << (100.0 * iters / max_iterations) << "%), open=" << open_set.size() << ", closed=" << closed_count << ", dist_to_goal=" << dist_to_goal << ", " << elapsed << " s" << std::endl;
+                for (bool b : closed_set_) if (b) closed_count++;
+                // open_set 内存估算：每个 QueueNode 16 字节 + deque 块开销 ~20%
+                const double mem_open = open_set.size() * sizeof(QueueNode) * 1.2 / (1024.0 * 1024.0);
+                std::cout << "  A* planning: " << iters << " / " << max_iterations << " iterations ("
+                          << (100.0 * iters / max_iterations) << "%), open=" << open_set.size()
+                          << " (" << mem_open << "MB), closed=" << closed_count << ", dist_to_goal=" << dist_to_goal
+                          << ", " << elapsed << " s" << std::endl;
                 next_log_iter = iters + log_interval;
             }
 
             for (const auto & dir : directions)
             {
-                GridIndex nbr{current.idx.x + dir.first.x, current.idx.y + dir.first.y, current.idx.z + dir.first.z};
+                GridIndex nbr{cur_idx.x + dir.first.x, cur_idx.y + dir.first.y, cur_idx.z + dir.first.z};
 
                 if (!isTraversableGrid(nbr)) {
                     continue;
                 }
 
                 const int64_t nbr_lin = gridLinear(nbr);
-                if (closed_set[nbr_lin]) {
+                if (closed_set_[nbr_lin]) {
                     continue;
                 }
 
-                double tentative_g = current.g + dir.second;
+                const float cur_g = g_score_[cur_lin] * 0.1f;  // 定点数转浮点
+                float tentative_g = cur_g + static_cast<float>(dir.second);
                 if (enable_preblocked_costmap) {
-                    tentative_g += preblocked_costmap_weight * getPreblockedCostGrid(nbr);
+                    tentative_g += static_cast<float>(preblocked_costmap_weight * getPreblockedCostGrid(nbr));
                 }
 
                 // 方向一致性惩罚：减少在阶跃位置斜向变向，鼓励沿路径方向直行
-                if (came_from[cur_lin] >= 0) {
+                if (came_from_[cur_lin] >= 0) {
                     // 从 came_from 恢复父节点 GridIndex
-                    const int64_t parent_lin = came_from[cur_lin];
+                    const int64_t parent_lin = came_from_[cur_lin];
                     const int64_t pz = parent_lin % grid_dim_z_;
                     const int64_t prem = parent_lin / grid_dim_z_;
                     const int64_t py = prem % grid_dim_y_;
@@ -261,9 +282,9 @@ namespace global_planner
                         static_cast<int>(pz + grid_min_.z)};
 
                     // 进方向 (parent → current) 和出方向 (current → nbr)
-                    const int in_dx = current.idx.x - parent.x;
-                    const int in_dy = current.idx.y - parent.y;
-                    const int in_dz = current.idx.z - parent.z;
+                    const int in_dx = cur_idx.x - parent.x;
+                    const int in_dy = cur_idx.y - parent.y;
+                    const int in_dz = cur_idx.z - parent.z;
                     const int out_dx = dir.first.x;
                     const int out_dy = dir.first.y;
                     const int out_dz = dir.first.z;
@@ -275,7 +296,14 @@ namespace global_planner
                         const double dot = (in_dx * out_dx + in_dy * out_dy + in_dz * out_dz) / (in_len * out_len);
                         // (1 - dot) / 2 ∈ [0, 1]：0=同向, 0.5=正交, 1=反向
                         const double dir_change = (1.0 - dot) * 0.5;
-                        tentative_g += dir_change_weight_ * dir_change;
+                        tentative_g += static_cast<float>(dir_change_weight_ * dir_change);
+
+                        // 阶跃方向变化额外惩罚：进方向有 z 分量但出方向没有，或反之
+                        // 用于强制要求跨越台阶时与台阶同方向，避免斜着上下台阶
+                        if (step_dir_change_weight_ > 0.0 &&
+                            (in_dz != 0) != (out_dz != 0)) {
+                            tentative_g += static_cast<float>(step_dir_change_weight_);
+                        }
                     }
                 }
 
@@ -287,37 +315,37 @@ namespace global_planner
                     bool bridge = false;
                     // 中间格1: 仅沿 x 方向走到目标列，y 保持当前行
                     const GridIndex mid1{
-                        current.idx.x + dir.first.x,
-                        current.idx.y,
-                        current.idx.z + dir.first.z};
+                        cur_idx.x + dir.first.x,
+                        cur_idx.y,
+                        cur_idx.z + dir.first.z};
                     if (!isTraversableGrid(mid1)) bridge = true;
                     // 中间格2: 仅沿 y 方向走到目标行，x 保持当前列
                     const GridIndex mid2{
-                        current.idx.x,
-                        current.idx.y + dir.first.y,
-                        current.idx.z + dir.first.z};
+                        cur_idx.x,
+                        cur_idx.y + dir.first.y,
+                        cur_idx.z + dir.first.z};
                     if (!isTraversableGrid(mid2)) bridge = true;
                     if (bridge) {
-                        tentative_g += diagonal_bridge_weight_;
+                        tentative_g += static_cast<float>(diagonal_bridge_weight_);
                     }
                 }
 
-                if (tentative_g < g_score[nbr_lin]) {
-                    came_from[nbr_lin] = cur_lin;
-                    g_score[nbr_lin] = tentative_g;
+                if (tentative_g * 10.0f < g_score_[nbr_lin]) {  // 浮点转定点比较
+                    came_from_[nbr_lin] = cur_lin;
+                    g_score_[nbr_lin] = static_cast<uint16_t>(std::min(65535.0f, tentative_g * 10.0f + 0.5f));  // 定点存储
                     const double h = std::sqrt(
                         static_cast<double>((nbr.x - goal.x) * (nbr.x - goal.x) +
                                             (nbr.y - goal.y) * (nbr.y - goal.y) +
                                             (nbr.z - goal.z) * (nbr.z - goal.z)));
-                    const double f = tentative_g + h;
-                    open_set.push(QueueNode{nbr, f, tentative_g});
+                    const float f = tentative_g + static_cast<float>(h);
+                    open_set.push(QueueNode{nbr_lin, f});
                 }
             }
         }
 
         const double elapsed = (clock() - plan_start) / static_cast<double>(CLOCKS_PER_SEC);
         int closed_count = 0;
-        for (bool b : closed_set) if (b) closed_count++;
+        for (bool b : closed_set_) if (b) closed_count++;
         std::cout << "  A* planning: FAILED after " << iters << " / " << max_iterations << " iterations (" << elapsed << " s), open=" << open_set.size() << ", closed=" << closed_count << std::endl;
         return false;
     }
@@ -337,6 +365,7 @@ namespace global_planner
 
     bool GlobalPlanner::findNearestFreeCell(const GridIndex & seed, double robot_radius, int radius_cells, bool require_ground_support,bool strict_direct_ground_support, int support_xy_radius_cells, int support_depth_cells,GridIndex & out) const
     {
+        // Phase 0: 检查 seed 本身
         if (isCellTraversable(
             seed, robot_radius, require_ground_support, strict_direct_ground_support,
             support_xy_radius_cells, support_depth_cells))
@@ -345,30 +374,53 @@ namespace global_planner
         return true;
         }
 
-        for (int r = 1; r <= radius_cells; ++r) {
-        for (int dz = 0; dz <= r; ++dz) {
-            for (int dx = -r; dx <= r; ++dx) {
-            for (int dy = -r; dy <= r; ++dy) {
-                if (std::max({std::abs(dx), std::abs(dy), std::abs(dz)}) != r) {
-                continue;
-                }
+        // Phase 1: Z 轴优先 —— 同一 XY，上下搜索（用于修正设错的 z 值，找地面）
+        for (int dz = 1; dz <= radius_cells; ++dz) {
+        // 向上
+        GridIndex up{seed.x, seed.y, seed.z + dz};
+        if (isCellTraversable(
+            up, robot_radius, require_ground_support, strict_direct_ground_support,
+            support_xy_radius_cells, support_depth_cells))
+        {
+            out = up;
+            return true;
+        }
+        // 向下
+        GridIndex down{seed.x, seed.y, seed.z - dz};
+        if (isCellTraversable(
+            down, robot_radius, require_ground_support, strict_direct_ground_support,
+            support_xy_radius_cells, support_depth_cells))
+        {
+            out = down;
+            return true;
+        }
+        }
 
-                GridIndex c1{seed.x + dx, seed.y + dy, seed.z + dz};
+        // Phase 2: XY 逐步外扩，每个 XY 位置仍优先搜索 Z
+        for (int r = 1; r <= radius_cells; ++r) {
+        // 收集当前壳层的所有 XY 偏移（Chebyshev 距离 == r）
+        for (int dx = -r; dx <= r; ++dx) {
+            for (int dy = -r; dy <= r; ++dy) {
+            if (std::max(std::abs(dx), std::abs(dy)) != r) {
+                continue;
+            }
+            // 对该 XY 位置，优先搜索 Z (0 → radius_cells)
+            for (int dz = 0; dz <= radius_cells; ++dz) {
+                GridIndex up{seed.x + dx, seed.y + dy, seed.z + dz};
                 if (isCellTraversable(
-                    c1, robot_radius, require_ground_support, strict_direct_ground_support,
+                    up, robot_radius, require_ground_support, strict_direct_ground_support,
                     support_xy_radius_cells, support_depth_cells))
                 {
-                out = c1;
+                out = up;
                 return true;
                 }
-
                 if (dz > 0) {
-                GridIndex c2{seed.x + dx, seed.y + dy, seed.z - dz};
+                GridIndex down{seed.x + dx, seed.y + dy, seed.z - dz};
                 if (isCellTraversable(
-                    c2, robot_radius, require_ground_support, strict_direct_ground_support,
+                    down, robot_radius, require_ground_support, strict_direct_ground_support,
                     support_xy_radius_cells, support_depth_cells))
                 {
-                    out = c2;
+                    out = down;
                     return true;
                 }
                 }
@@ -723,11 +775,22 @@ namespace global_planner
 
         const clock_t build_start = clock();
 
-        double min_x, min_y, min_z, max_x, max_y, max_z;
-        octree_->getMetricMin(min_x, min_y, min_z);
-        octree_->getMetricMax(max_x, max_y, max_z);
-        const GridIndex min_idx = worldToGrid(min_x, min_y, min_z);
-        const GridIndex max_idx = worldToGrid(max_x, max_y, max_z);
+        // 使用缓存的 grid_min_/max_，而不是重新调用 octree_->getMetricMin/Max()
+        // 确保 rebuildDerivedLayers 和 buildTraversableGrid 使用一致的网格边界
+        const GridIndex min_idx = grid_min_;
+        const GridIndex max_idx = grid_max_;
+
+        // 从 occupancy cache 预计算每列的最高占据 z，用于限制顶部扫描范围
+        // (xy → max_z)，同时收集有占据体素的 (x,y) 列
+        std::unordered_map<int64_t, int> column_max_occ_z;
+        column_max_occ_z.reserve(occupancy_cache_.size() / 4);
+        for (const auto & idx : occupancy_cache_) {
+            const int64_t xy_key = (static_cast<int64_t>(idx.x) << 32) | static_cast<int64_t>(idx.y);
+            auto it = column_max_occ_z.find(xy_key);
+            if (it == column_max_occ_z.end() || idx.z > it->second) {
+                column_max_occ_z[xy_key] = idx.z;
+            }
+        }
 
         // 预计算所有 (x,y) 列对
         struct XY { int x, y; };
@@ -757,8 +820,27 @@ namespace global_planner
 
             std::vector<GridIndex> local_results;
 
-            // 先用 occupancy cache 快速定位第一个非占据 z 层（即地面以上），
-            // 跳过大段地下岩层，避免对每个 z 都做昂贵的 isCellTraversable。
+            const int64_t xy_key = (static_cast<int64_t>(x) << 32) | static_cast<int64_t>(y);
+            auto max_occ_it = column_max_occ_z.find(xy_key);
+
+            // 跳过完全无占据体素的列（无地面支撑可能），不做任何处理
+            if (max_occ_it == column_max_occ_z.end()) {
+                const int64_t done = processed.fetch_add(1) + 1;
+                const int pct = static_cast<int>(done * 100LL / total_xy);
+                if (pct >= next_log_pct) {
+#pragma omp critical
+                    if (pct >= next_log_pct) {
+                        std::cout << "  Traversable layer: " << pct << "% (" << static_cast<long long>(done) << " / " << static_cast<long long>(total_xy) << " columns, " << traversable_cells_.size() << " traversable, " << ((clock() - build_start) / static_cast<double>(CLOCKS_PER_SEC)) << " s)" << std::endl;
+                        next_log_pct = pct + 10;
+                        if (next_log_pct > 100) next_log_pct = 100;
+                    }
+                }
+                continue;
+            }
+
+            // 双向限制扫描范围：
+            // 下限：first_free_z（跳过大段地下充满岩层）
+            // 上限：该列最高占据 z + ground_support_depth_cells（跳过无地面支撑的高空区）
             int first_free_z = max_idx.z + 1;
             for (int z = min_idx.z; z <= max_idx.z; ++z) {
                 if (!isOccupiedCell(GridIndex{x, y, z})) {
@@ -767,8 +849,12 @@ namespace global_planner
                 }
             }
 
+            // 上限 = 最高占据 z + ground_support_depth + robot_radius 安全冗余
+            const int robot_radius_cells = std::max(1, static_cast<int>(std::ceil(robot_radius / octree_->getResolution())));
+            const int column_z_max = std::min(max_idx.z, max_occ_it->second + support_depth_cells + robot_radius_cells);
+
             // 从第一个 free cell 开始检查 traversability
-            for (int z = first_free_z; z <= max_idx.z; ++z) {
+            for (int z = first_free_z; z <= column_z_max; ++z) {
                 const GridIndex idx{x, y, z};
                 if (!isInsideMetricBounds(idx) || isOccupiedCell(idx)) {
                     continue;
@@ -817,11 +903,8 @@ namespace global_planner
         }
         const clock_t build_start = clock();
 
-        double min_x, min_y, min_z, max_x, max_y, max_z;
-        octree_->getMetricMin(min_x, min_y, min_z);
-        octree_->getMetricMax(max_x, max_y, max_z);
-        grid_min_ = worldToGrid(min_x, min_y, min_z);
-        grid_max_ = worldToGrid(max_x, max_y, max_z);
+        // 使用缓存的 metric bounds，而不是重新调用 octree_->getMetricMin/Max()
+        // 避免 OctoMap 内部状态变化导致网格维度不一致
         grid_dim_x_ = static_cast<int64_t>(grid_max_.x - grid_min_.x + 1);
         grid_dim_y_ = static_cast<int64_t>(grid_max_.y - grid_min_.y + 1);
         grid_dim_z_ = static_cast<int64_t>(grid_max_.z - grid_min_.z + 1);
@@ -833,7 +916,7 @@ namespace global_planner
         }
 
         traversable_grid_.resize(grid_size, false);
-        preblocked_cost_grid_.resize(grid_size, 0.0);
+        preblocked_cost_grid_.resize(grid_size, 0);  // uint8_t, 0 = cost 0.0
 
         for (const auto & c : traversable_cells_) {
             const int64_t lin = gridLinear(c);
@@ -845,7 +928,7 @@ namespace global_planner
         for (const auto & entry : preblocked_costmap_) {
             const int64_t lin = gridLinear(entry.first);
             if (lin >= 0 && lin < grid_size) {
-                preblocked_cost_grid_[lin] = entry.second;
+                preblocked_cost_grid_[lin] = static_cast<uint8_t>(std::min(255.0, entry.second * 255.0 + 0.5));
             }
         }
 
@@ -858,13 +941,18 @@ namespace global_planner
 #pragma omp parallel for num_threads(nt_bt) schedule(static) if(nt_bt != 1)
         for (int64_t lin = 0; lin < grid_size; ++lin) {
             if (!traversable_grid_[lin]) {
-                preblocked_cost_grid_[lin] = 1.0;
+                preblocked_cost_grid_[lin] = 255;  // 最高代价
             }
         }
 
         std::cout << "  Traversable grid: built " << grid_dim_x_ << "x" << grid_dim_y_ << "x" << grid_dim_z_
                   << " = " << grid_size << " cells in "
                   << ((clock() - build_start) / static_cast<double>(CLOCKS_PER_SEC)) << " s" << std::endl;
+
+        // 预分配 A* 固定内存（规划时重用，避免临时分配）
+        g_score_.resize(grid_size, G_SCORE_INF);
+        came_from_.resize(grid_size, -1);
+        closed_set_.resize(grid_size, false);
     }
 
     bool GlobalPlanner::isInsideMetricBounds(const GridIndex & idx) const
@@ -892,6 +980,13 @@ namespace global_planner
         metric_max_ = PointPose{max_x, max_y, max_z};
         grid_min_ = worldToGrid(min_x, min_y, min_z);
         grid_max_ = worldToGrid(max_x, max_y, max_z);
+        std::cout << "  [Debug] OctoMap metric bounds: [" << min_x << ", " << min_y << ", " << min_z << "] to ["
+                  << max_x << ", " << max_y << ", " << max_z << "]" << std::endl;
+        std::cout << "  [Debug] Grid bounds: [" << grid_min_.x << ", " << grid_min_.y << ", " << grid_min_.z << "] to ["
+                  << grid_max_.x << ", " << grid_max_.y << ", " << grid_max_.z << "]" << std::endl;
+        std::cout << "  [Debug] Grid dimensions: " << (grid_max_.x - grid_min_.x + 1) << " x "
+                  << (grid_max_.y - grid_min_.y + 1) << " x " << (grid_max_.z - grid_min_.z + 1) << " = "
+                  << ((int64_t)(grid_max_.x - grid_min_.x + 1) * (grid_max_.y - grid_min_.y + 1) * (grid_max_.z - grid_min_.z + 1)) << " cells" << std::endl;
     }
 
     bool GlobalPlanner::isOccupiedCell(const GridIndex & idx) const
@@ -1341,13 +1436,9 @@ namespace global_planner
                 if (pct >= next_log_pct) {
 #pragma omp critical
                     if (pct >= next_log_pct) {
-                        size_t total_local = 0;
-                        for (const auto & lc : local_costmaps) {
-                            total_local += lc.size();
-                        }
                         std::cout << "  Preblocked costmap: " << pct << "% ("
                                   << static_cast<long long>(done) << " / " << total_cells
-                                  << " cells, " << total_local << " costmap, "
+                                  << " cells, "
                                   << ((clock() - build_start) / static_cast<double>(CLOCKS_PER_SEC))
                                   << " s)" << std::endl;
                         next_log_pct = pct + 10;
@@ -1396,6 +1487,10 @@ namespace global_planner
 
         simplifyPath(planner_results_, smoothing_simplify_epsilon_);
         if (planner_results_.size() < 2) return;
+
+        // 台阶方向对齐延伸（在 z 平滑之前）
+        const double res = octree_ ? octree_->getResolution() : 0.5;
+        extendStairAlignment(planner_results_, res * 1.5);  // 1.5个栅格高度差视为台阶
 
         smoothZStairSteps(planner_results_, smoothing_z_window_radius_);
 
@@ -1457,6 +1552,154 @@ namespace global_planner
         }
 
         path = std::move(smoothed);
+    }
+
+    // ============================================================================
+    // 台阶方向对齐延伸：检测台阶位置，延伸前后路径使其保持同方向
+    // ============================================================================
+    void GlobalPlanner::extendStairAlignment(std::vector<PointPose> & path, double min_z_diff) const
+    {
+        if (path.size() < 3) return;
+        if (!octree_) return;
+
+        const double res = octree_->getResolution();
+        const size_t min_stair_points = 3;  // 台阶前后最少点数
+
+        // 检测台阶位置：z 高度变化超过阈值
+        std::vector<size_t> stair_indices;
+        for (size_t i = 1; i < path.size(); ++i) {
+            const double dz = std::abs(path[i].z - path[i - 1].z);
+            if (dz >= min_z_diff) {
+                stair_indices.push_back(i);
+            }
+        }
+
+        if (stair_indices.empty()) return;
+
+        // 对每个台阶位置进行延伸
+        std::vector<PointPose> extended;
+        extended.reserve(path.size() + stair_indices.size() * 4);  // 预留空间
+
+        size_t last_inserted = 0;
+
+        for (size_t stair_idx : stair_indices) {
+            // 插入台阶之前的路径点
+            for (size_t i = last_inserted; i < stair_idx; ++i) {
+                extended.push_back(path[i]);
+            }
+            last_inserted = stair_idx;
+
+            // 台阶前的点（台阶起点）
+            const PointPose & before = path[stair_idx - 1];
+            // 台阶后的点（台阶终点）
+            const PointPose & after = path[stair_idx];
+
+            // 计算台阶方向（XY平面）
+            const double dx = after.x - before.x;
+            const double dy = after.y - before.y;
+            const double len_xy = std::sqrt(dx * dx + dy * dy);
+            if (len_xy < 1e-6) continue;  // 垂直台阶，跳过
+
+            // 单位方向向量
+            const double ux = dx / len_xy;
+            const double uy = dy / len_xy;
+
+            // 台阶高度变化方向
+            const double dz = after.z - before.z;
+
+            // 延伸距离：至少一个栅格边长，最多延伸到路径拐点
+            const double extend_dist = std::max(res * 2.0, len_xy * 0.5);
+
+            // 向前延伸（从台阶起点向前延伸，保持台阶方向）
+            if (stair_idx >= min_stair_points) {
+                // 找到台阶前的方向
+                size_t before_idx = stair_idx - 2;
+                double prev_dir_x = before.x - path[before_idx].x;
+                double prev_dir_y = before.y - path[before_idx].y;
+                double prev_len = std::sqrt(prev_dir_x * prev_dir_x + prev_dir_y * prev_dir_y);
+
+                // 如果前方方向与台阶方向不同，需要延伸对齐
+                if (prev_len > 1e-6) {
+                    double prev_ux = prev_dir_x / prev_len;
+                    double prev_uy = prev_dir_y / prev_len;
+                    double dot = prev_ux * ux + prev_uy * uy;
+
+                    // 方向差异大时，添加延伸点
+                    if (dot < 0.9) {  // 夹角 > 25度
+                        // 在台阶起点前添加一个过渡点，使其逐渐转向台阶方向
+                        PointPose extend_before;
+                        extend_before.x = before.x - ux * extend_dist;
+                        extend_before.y = before.y - uy * extend_dist;
+                        extend_before.z = before.z;  // 保持同一高度
+
+                        // 检查延伸点是否可通行
+                        const GridIndex gi = worldToGrid(extend_before.x, extend_before.y, extend_before.z);
+                        if (isTraversableGrid(gi)) {
+                            // 插入延伸点（在台阶起点之前）
+                            extended.push_back(extend_before);
+                        }
+                    }
+                }
+            }
+
+            // 插入台阶起点
+            extended.push_back(before);
+
+            // 向后延伸（从台阶终点向后延伸，保持台阶方向）
+            if (stair_idx + 1 < path.size()) {
+                // 找到台阶后的方向
+                const PointPose & next = path[stair_idx + 1];
+                double next_dir_x = next.x - after.x;
+                double next_dir_y = next.y - after.y;
+                double next_len = std::sqrt(next_dir_x * next_dir_x + next_dir_y * next_dir_y);
+
+                // 如果后方方向与台阶方向不同，需要延伸对齐
+                if (next_len > 1e-6) {
+                    double next_ux = next_dir_x / next_len;
+                    double next_uy = next_dir_y / next_len;
+                    double dot = next_ux * ux + next_uy * uy;
+
+                    // 方向差异大时，添加延伸点
+                    if (dot < 0.9) {  // 夹角 > 25度
+                        // 在台阶终点后添加一个过渡点，使其保持台阶方向
+                        PointPose extend_after;
+                        extend_after.x = after.x + ux * extend_dist;
+                        extend_after.y = after.y + uy * extend_dist;
+                        extend_after.z = after.z;  // 保持台阶后高度
+
+                        // 检查延伸点是否可通行
+                        const GridIndex gi = worldToGrid(extend_after.x, extend_after.y, extend_after.z);
+                        if (isTraversableGrid(gi)) {
+                            // 先插入台阶终点
+                            extended.push_back(after);
+                            // 再插入延伸点
+                            extended.push_back(extend_after);
+                            last_inserted = stair_idx + 1;  // 跳过已经插入的点
+                            continue;
+                        }
+                    }
+                }
+            }
+
+            // 正常插入台阶终点
+            extended.push_back(after);
+        }
+
+        // 插入剩余路径点
+        for (size_t i = last_inserted; i < path.size(); ++i) {
+            extended.push_back(path[i]);
+        }
+
+        // 验证延伸后的路径安全性
+        for (size_t i = 1; i < extended.size(); ++i) {
+            if (!isSegmentTraversable(extended[i - 1], extended[i])) {
+                // 不安全，回退到原路径
+                path = std::move(extended);
+                return;
+            }
+        }
+
+        path = std::move(extended);
     }
 
     bool GlobalPlanner::isSegmentTraversable(const PointPose & a, const PointPose & b) const
@@ -1552,7 +1795,7 @@ namespace global_planner
         // 第一遍：找到最高可通行层的z坐标
         double max_traversable_z = -1e9;
         for (int64_t lin = 0; lin < size; ++lin) {
-            if (preblocked_cost_grid_[lin] < 0.999) {
+            if (preblocked_cost_grid_[lin] < 255) {  // cost < 1.0
                 const int64_t z_off = lin % grid_dim_z_;
                 const double wz = (z_off + grid_min_.z + 0.5) * res;
                 if (wz > max_traversable_z) max_traversable_z = wz;
@@ -1567,8 +1810,8 @@ namespace global_planner
 
         int64_t total = 0;
         for (int64_t lin = 0; lin < size; ++lin) {
-            const double c = preblocked_cost_grid_[lin];
-            if (c >= 0.999) continue;  // 排除障碍(c=1.0)，已在occupied_map_cloud中可见
+            const uint8_t c_byte = preblocked_cost_grid_[lin];
+            if (c_byte >= 255) continue;  // 排除障碍(c=255)
 
             const int64_t z_off = lin % grid_dim_z_;
             const double wz = (z_off + grid_min_.z + 0.5) * res;
@@ -1586,7 +1829,7 @@ namespace global_planner
                 static_cast<int>(z_off + grid_min_.z)};
             const auto p = gridToWorld(idx);
             pos.push_back(PointPose{p.x(), p.y(), p.z()});
-            cost.push_back(c);
+            cost.push_back(c_byte / 255.0);  // 转换回 0.0~1.0
         }
 
         out_positions = std::move(pos);

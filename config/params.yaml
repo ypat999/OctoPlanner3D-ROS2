@@ -3,7 +3,7 @@
     # 输入 PCD 点云文件路径
     # 路径说明：通过global_config或launch参数指定，此处为默认值
     # 实际运行时由 global_config.global_config.OCTOPLANNER_PCD_FILE_PATH 或 launch params_file 参数决定
-    input_pcd: "/home/ztl/slam_data/3d_map/1f_down10.pcd"  # 默认路径，可被global_config覆盖
+    input_pcd: "/home/ywj/slam_data/3d_map/1f_down10.pcd"  # 默认路径，可被global_config覆盖
 
     # 输出 .bt 八叉树文件（不填则自动与 PCD 同名，e.g. 3dmap.pcd → 3dmap.bt）
     # output_bt: "result_cleaned.bt"
@@ -73,7 +73,7 @@
 
     # 地面支撑XY半径（栅格数），增加可支持斜坡
     # 减小此值可减少跨越小障碍物（如路沿、小草丛），保持更大的平坦区域
-    ground_support_xy_radius_cells: 1
+    ground_support_xy_radius_cells: 2
 
     # 地面支撑深度（栅格数），增加可支持跨楼梯
     # 减小此值可减少跨越台阶和楼梯，适合走平路场景
@@ -92,12 +92,12 @@
 
     # 预阻塞代价权重，增加此值会让路径更远离障碍物
     # 增加此值可减少靠近草丛和路沿的行为，路径会保持在更平坦的区域
-    preblocked_costmap_weight: 2.0
+    preblocked_costmap_weight: 6.0
 
     # 代价衰减因子（Nav2 风格）：控制从 inscribed_radius 到 inflation_radius 的衰减速度
     # cost = exp(-factor * normalized_distance)，factor 越大衰减越快，窄通道 cost 叠加更平缓
     # Nav2 典型值：3.0~10.0；值越大，cost 场更集中在障碍物附近，远离障碍处快速降到 0
-    cost_scaling_factor: 10.0
+    cost_scaling_factor: 5.0
 
     # 只使用最低可通行层：开启后在每个 (x,y) 列只保留最低的 traversable 格子
     # true = 禁止爬楼梯/上平台，路径保持在地面层
@@ -113,6 +113,10 @@
     # 说明对角格子是噪声"桥梁"（同高但正前/左右低一格），应加罚避免折角路径
     # 0 = 禁用；值越大越严格地阻止噪声桥接对角移动；典型值 3.0~10.0
     diagonal_bridge_weight: 5.0
+    # 阶跃方向变化惩罚：进方向有 z 分量但出方向没有，或反之
+    # 用于强制要求跨越台阶时与台阶同方向，避免斜着上下台阶
+    # 0 = 禁用；值越大越严格；典型值 3.0~10.0
+    step_dir_change_weight: 5.0
 
     # ===== 路径平滑参数 =====
     # 流程：简化(碰撞感知) -> 约束式梯度平滑(稀疏点) -> 碰撞感知插值
