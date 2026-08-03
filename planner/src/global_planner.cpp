@@ -267,19 +267,38 @@ namespace global_planner
         const auto h_start = euclidean(start, goal);
         open_set.push(QueueNode{start_lin, static_cast<float>(h_start)});
 
-        std::vector<std::pair<GridIndex, double>> directions;
+        // 26 方向预计算：坐标增量、长度，以及三种线性偏移（邻居 / 对角线中间格1 / 中间格2），
+        // 使内层循环无需 gridLinear 的乘加与父节点解码的 divmod/sqrt
+        struct DirInfo
+        {
+            int dx;
+            int dy;
+            int dz;
+            double dist;
+            int64_t nbr_off;    // (dx,dy,dz) 邻居线性偏移
+            int64_t mid1_off;   // (dx,0,dz) 中间格1 线性偏移（y 不变）
+            int64_t mid2_off;   // (0,dy,dz) 中间格2 线性偏移（x 不变）
+        };
+        const int64_t gydz = grid_dim_y_ * grid_dim_z_;  // x 方向线性步进
+        const int64_t gz = grid_dim_z_;                  // y 方向线性步进
+        std::vector<DirInfo> directions;
         directions.reserve(26);
         for (int dx = -1; dx <= 1; ++dx) {
             for (int dy = -1; dy <= 1; ++dy) {
                 for (int dz = -1; dz <= 1; ++dz) {
                     if (dx == 0 && dy == 0 && dz == 0) continue;
                     const double dist = std::sqrt(static_cast<double>(dx*dx + dy*dy + dz*dz));
-                    directions.emplace_back(GridIndex{dx, dy, dz}, dist);
+                    directions.push_back(DirInfo{
+                        dx, dy, dz, dist,
+                        dx * gydz + dy * gz + dz,   // 邻居
+                        dx * gydz + dz,             // 中间格1
+                        dy * gz + dz});             // 中间格2
                 }
             }
         }
 
         int iters = 0;
+        int closed_count = 0;  // 增量计数，避免日志阶段全数组扫描 closed_set_
         resetGlobalTimer();
         const int log_interval = std::max(1, max_iterations / 20);
         int next_log_iter = log_interval;
@@ -299,6 +318,7 @@ namespace global_planner
                 continue;
             }
             closed_set_[cur_lin] = true;
+            ++closed_count;
 
             // 从线性索引恢复 GridIndex
             const int64_t cz = cur_lin % grid_dim_z_;
@@ -309,6 +329,23 @@ namespace global_planner
                 static_cast<int>(cx + grid_min_.x),
                 static_cast<int>(cy + grid_min_.y),
                 static_cast<int>(cz + grid_min_.z)};
+
+            // 父节点进方向信息提升到 26 方向循环外：只解码一次
+            // （原实现在每个方向展开时都做 3 次整数除法 + 1 次 sqrt）
+            int in_dx = 0, in_dy = 0, in_dz = 0;
+            double in_len = 0.0;
+            const int64_t cur_parent_lin = came_from_[cur_lin];
+            if (cur_parent_lin >= 0) {
+                const int64_t pz = cur_parent_lin % grid_dim_z_;
+                const int64_t prem = cur_parent_lin / grid_dim_z_;
+                const int64_t py = prem % grid_dim_y_;
+                const int64_t px = prem / grid_dim_y_;
+                in_dx = cur_idx.x - static_cast<int>(px + grid_min_.x);
+                in_dy = cur_idx.y - static_cast<int>(py + grid_min_.y);
+                in_dz = cur_idx.z - static_cast<int>(pz + grid_min_.z);
+                in_len = std::sqrt(
+                    static_cast<double>(in_dx * in_dx + in_dy * in_dy + in_dz * in_dz));
+            }
 
             if (cur_lin == goal_lin) {
                 std::vector<GridIndex> path;
@@ -354,8 +391,6 @@ namespace global_planner
                     static_cast<double>((cur_idx.x - goal.x) * (cur_idx.x - goal.x) +
                                         (cur_idx.y - goal.y) * (cur_idx.y - goal.y) +
                                         (cur_idx.z - goal.z) * (cur_idx.z - goal.z))) * octree_->getResolution();
-                int closed_count = 0;
-                for (bool b : closed_set_) if (b) closed_count++;
                 // open_set 内存估算：每个 QueueNode 16 字节 + deque 块开销 ~20%
                 const double mem_open = open_set.size() * sizeof(QueueNode) * 1.2 / (1024.0 * 1024.0);
                 std::cout << "  A* planning: " << iters << " / " << max_iterations << " iterations ("
@@ -367,81 +402,54 @@ namespace global_planner
 
             for (const auto & dir : directions)
             {
-                GridIndex nbr{cur_idx.x + dir.first.x, cur_idx.y + dir.first.y, cur_idx.z + dir.first.z};
-
-                if (!isTraversableGrid(nbr)) {
+                // 邻居坐标用加法推进（避免 gridLinear 的乘加），边界检查用整数比较
+                const int nbrx = cur_idx.x + dir.dx;
+                const int nbry = cur_idx.y + dir.dy;
+                const int nbrz = cur_idx.z + dir.dz;
+                if (nbrx < grid_min_.x || nbrx > grid_max_.x ||
+                    nbry < grid_min_.y || nbry > grid_max_.y ||
+                    nbrz < grid_min_.z || nbrz > grid_max_.z) {
                     continue;
                 }
 
-                const int64_t nbr_lin = gridLinear(nbr);
-                if (closed_set_[nbr_lin]) {
+                const int64_t nbr_lin = cur_lin + dir.nbr_off;
+                if (closed_set_[nbr_lin] || !traversable_grid_[nbr_lin]) {
                     continue;
                 }
 
                 const float cur_g = g_score_[cur_lin] * 0.1f;  // 定点数转浮点
-                float tentative_g = cur_g + static_cast<float>(dir.second);
+                float tentative_g = cur_g + static_cast<float>(dir.dist);
                 if (enable_preblocked_costmap) {
-                    tentative_g += static_cast<float>(preblocked_costmap_weight * getPreblockedCostGrid(nbr));
+                    // nbr_lin 已在界内，preblocked_cost_grid_ 与 traversable_grid_ 同尺寸，可直接索引
+                    tentative_g += static_cast<float>(preblocked_costmap_weight *
+                        (preblocked_cost_grid_[nbr_lin] / 255.0));
                 }
 
                 // 方向一致性惩罚：减少在阶跃位置斜向变向，鼓励沿路径方向直行
-                if (came_from_[cur_lin] >= 0) {
-                    // 从 came_from 恢复父节点 GridIndex
-                    const int64_t parent_lin = came_from_[cur_lin];
-                    const int64_t pz = parent_lin % grid_dim_z_;
-                    const int64_t prem = parent_lin / grid_dim_z_;
-                    const int64_t py = prem % grid_dim_y_;
-                    const int64_t px = prem / grid_dim_y_;
-                    const GridIndex parent{
-                        static_cast<int>(px + grid_min_.x),
-                        static_cast<int>(py + grid_min_.y),
-                        static_cast<int>(pz + grid_min_.z)};
+                // （父节点进方向已在循环外解码，in_len > 1e-6 等价于 came_from >= 0）
+                if (in_len > 1e-6) {
+                    const double out_len = dir.dist;
+                    const double dot = (in_dx * dir.dx + in_dy * dir.dy + in_dz * dir.dz) / (in_len * out_len);
+                    // (1 - dot) / 2 ∈ [0, 1]：0=同向, 0.5=正交, 1=反向
+                    const double dir_change = (1.0 - dot) * 0.5;
+                    tentative_g += static_cast<float>(dir_change_weight_ * dir_change);
 
-                    // 进方向 (parent → current) 和出方向 (current → nbr)
-                    const int in_dx = cur_idx.x - parent.x;
-                    const int in_dy = cur_idx.y - parent.y;
-                    const int in_dz = cur_idx.z - parent.z;
-                    const int out_dx = dir.first.x;
-                    const int out_dy = dir.first.y;
-                    const int out_dz = dir.first.z;
-
-                    // 归一化点积 → cos(angle)，用于衡量方向变化
-                    const double in_len = std::sqrt(static_cast<double>(in_dx * in_dx + in_dy * in_dy + in_dz * in_dz));
-                    const double out_len = dir.second;
-                    if (in_len > 1e-6 && out_len > 1e-6) {
-                        const double dot = (in_dx * out_dx + in_dy * out_dy + in_dz * out_dz) / (in_len * out_len);
-                        // (1 - dot) / 2 ∈ [0, 1]：0=同向, 0.5=正交, 1=反向
-                        const double dir_change = (1.0 - dot) * 0.5;
-                        tentative_g += static_cast<float>(dir_change_weight_ * dir_change);
-
-                        // 阶跃方向变化额外惩罚：进方向有 z 分量但出方向没有，或反之
-                        // 用于强制要求跨越台阶时与台阶同方向，避免斜着上下台阶
-                        if (step_dir_change_weight_ > 0.0 &&
-                            (in_dz != 0) != (out_dz != 0)) {
-                            tentative_g += static_cast<float>(step_dir_change_weight_);
-                        }
+                    // 阶跃方向变化额外惩罚：进方向有 z 分量但出方向没有，或反之
+                    // 用于强制要求跨越台阶时与台阶同方向，避免斜着上下台阶
+                    if (step_dir_change_weight_ > 0.0 &&
+                        (in_dz != 0) != (dir.dz != 0)) {
+                        tentative_g += static_cast<float>(step_dir_change_weight_);
                     }
                 }
 
                 // 对角线跨越惩罚：xy 平面对角移动时，检查中间轴对齐格子
                 // 若中间格子在目标 z 层不可通行，说明对角格子是噪声"桥梁"
                 // 用于绕过高度变化，应加罚以避免折角路径
+                // 中间格与 nbr 同界内（x 或 y 保持 cur 的界内值），线性偏移可直接索引
                 if (diagonal_bridge_weight_ > 0.0 &&
-                    std::abs(dir.first.x) + std::abs(dir.first.y) >= 2) {
-                    bool bridge = false;
-                    // 中间格1: 仅沿 x 方向走到目标列，y 保持当前行
-                    const GridIndex mid1{
-                        cur_idx.x + dir.first.x,
-                        cur_idx.y,
-                        cur_idx.z + dir.first.z};
-                    if (!isTraversableGrid(mid1)) bridge = true;
-                    // 中间格2: 仅沿 y 方向走到目标行，x 保持当前列
-                    const GridIndex mid2{
-                        cur_idx.x,
-                        cur_idx.y + dir.first.y,
-                        cur_idx.z + dir.first.z};
-                    if (!isTraversableGrid(mid2)) bridge = true;
-                    if (bridge) {
+                    std::abs(dir.dx) + std::abs(dir.dy) >= 2) {
+                    if (!traversable_grid_[cur_lin + dir.mid1_off] ||
+                        !traversable_grid_[cur_lin + dir.mid2_off]) {
                         tentative_g += static_cast<float>(diagonal_bridge_weight_);
                     }
                 }
@@ -450,9 +458,9 @@ namespace global_planner
                     came_from_[nbr_lin] = cur_lin;
                     g_score_[nbr_lin] = static_cast<uint16_t>(std::min(65535.0f, tentative_g * 10.0f + 0.5f));  // 定点存储
                     const double h = std::sqrt(
-                        static_cast<double>((nbr.x - goal.x) * (nbr.x - goal.x) +
-                                            (nbr.y - goal.y) * (nbr.y - goal.y) +
-                                            (nbr.z - goal.z) * (nbr.z - goal.z)));
+                        static_cast<double>((nbrx - goal.x) * (nbrx - goal.x) +
+                                            (nbry - goal.y) * (nbry - goal.y) +
+                                            (nbrz - goal.z) * (nbrz - goal.z)));
                     const float f = tentative_g + static_cast<float>(h);
                     open_set.push(QueueNode{nbr_lin, f});
                 }
@@ -460,8 +468,6 @@ namespace global_planner
         }
 
         const double elapsed = elapsedSec();
-        int closed_count = 0;
-        for (bool b : closed_set_) if (b) closed_count++;
         std::cout << "  A* planning: FAILED after " << iters << " / " << max_iterations << " iterations (" << elapsed << " s), open=" << open_set.size() << ", closed=" << closed_count << std::endl;
         return false;
     }

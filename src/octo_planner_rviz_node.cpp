@@ -533,7 +533,6 @@ private:
     }
 
     publishNavPath(path);
-    publishCostCloud();
     RCLCPP_INFO(get_logger(), "[Nav Mode] Published nav path with %zu poses (%.2f s).",
                 path.size(), plan_elapsed);
   }
@@ -562,7 +561,6 @@ private:
     }
 
     publishTestPath(path);
-    publishCostCloud();
     RCLCPP_INFO(get_logger(), "[Test Mode] Published test path with %zu poses (%.2f s).", path.size(), plan_elapsed);
   }
 
