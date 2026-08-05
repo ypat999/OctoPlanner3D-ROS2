@@ -19,15 +19,17 @@ OctoPlanner配置已添加到`global_config/global_config/__init__.py`：
 'ywj-B250-D3A': {
     # OctoPlanner配置
     'OCTOPLANNER_BASE_CODE_PATH': '/home/ywj/git/dog_slam/LIO-SAM_MID360_ROS2_PKG/ros2/src/OctoPlanner3D-ROS2/',
-    'OCTOPLANNER_PCD_FILE_PATH': '/home/ywj/slam_data/pcd/octomap.pcd',
+    'POINT_CLOUD_MAP_PATH': '/home/ywj/slam_data/3d_map/octomap.pcd',
     'OCTOPLANNER_PARAMS_FILE': '/home/ywj/git/dog_slam/LIO-SAM_MID360_ROS2_PKG/ros2/src/OctoPlanner3D-ROS2/config/params.yaml',
 }
 ```
 
 **配置项说明**：
 - `OCTOPLANNER_BASE_CODE_PATH`：OctoPlanner代码路径
-- `OCTOPLANNER_PCD_FILE_PATH`：PCD地图文件路径（不同主机可配置不同地图）
+- `POINT_CLOUD_MAP_PATH`：3D点云地图文件路径（用于OctoPlanner和Lidar定位，不同主机可配置不同地图）
 - `OCTOPLANNER_PARAMS_FILE`：参数文件路径
+
+**注意**：`POINT_CLOUD_MAP_PATH` 是合并后的配置项，同时用于 OctoPlanner 和 Lidar Localization。
 
 ### **2. Launch文件使用**
 
@@ -104,7 +106,7 @@ config_by_machine = {
         
         # OctoPlanner配置
         'OCTOPLANNER_BASE_CODE_PATH': '/path/to/OctoPlanner3D-ROS2/',
-        'OCTOPLANNER_PCD_FILE_PATH': '/path/to/your_octomap.pcd',
+        'POINT_CLOUD_MAP_PATH': '/path/to/your_3d_map.pcd',
         'OCTOPLANNER_PARAMS_FILE': '/path/to/OctoPlanner3D-ROS2/config/params.yaml',
     },
 }
@@ -179,7 +181,7 @@ ros2 launch nav2_dog_slam lio_nav2_unified_3d.launch.py
 2. **PCD文件路径错误**
    ```bash
    # 检查global_config配置
-   python3 -c "from global_config.global_config import OCTOPLANNER_PCD_FILE_PATH; print(OCTOPLANNER_PCD_FILE_PATH)"
+   python3 -c "from global_config.global_config import POINT_CLOUD_MAP_PATH; print(POINT_CLOUD_MAP_PATH)"
    ```
 
 3. **namespace话题不匹配**

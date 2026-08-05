@@ -13,7 +13,7 @@ def generate_launch_description():
     try:
         from global_config.global_config import (
             OCTOPLANNER_BASE_CODE_PATH,
-            OCTOPLANNER_PCD_FILE_PATH,
+            POINT_CLOUD_MAP_PATH,
             OCTOPLANNER_PARAMS_FILE,
             DEFAULT_NAMESPACE,
             DEFAULT_USE_SIM_TIME
