@@ -585,6 +585,104 @@ private:
     return true;
   }
 
+  // ===== Nav2 action 共享的分段规划与路径构造 =====
+  bool planActionSegment(
+    const global_planner::PointPose & start,
+    const global_planner::PointPose & goal,
+    std::vector<global_planner::PointPose> & raw_path,
+    double & elapsed_s)
+  {
+    const auto t0 = std::chrono::steady_clock::now();
+    planner_->makePlan(start, goal);
+    planner_->smoothPath();
+    planner_->getPlannerResults(raw_path);
+    elapsed_s =
+      std::chrono::duration<double>(std::chrono::steady_clock::now() - t0).count();
+    return !raw_path.empty();
+  }
+
+  global_planner::PointPose actionGoalToPlanner(
+    const geometry_msgs::msg::PoseStamped & goal_pose) const
+  {
+    global_planner::PointPose point;
+    point.x = goal_pose.pose.position.x;
+    point.y = goal_pose.pose.position.y;
+    // 保留 ComputePathToPose 原有的目标高度处理。
+    point.z = goal_pose.pose.position.z + goal_z_;
+    return point;
+  }
+
+  global_planner::PointPose actionStartToPlanner(
+    const geometry_msgs::msg::PoseStamped & start_pose) const
+  {
+    global_planner::PointPose point;
+    point.x = start_pose.pose.position.x;
+    point.y = start_pose.pose.position.y;
+    point.z = start_pose.pose.position.z + start_z_;
+    return point;
+  }
+
+  void fillActionPath(
+    nav_msgs::msg::Path & path,
+    const std::vector<global_planner::PointPose> & raw,
+    const geometry_msgs::msg::Quaternion & final_orientation,
+    bool apply_final_orientation = true) const
+  {
+    path.poses.clear();
+    path.poses.reserve(raw.size());
+    for (size_t i = 0; i < raw.size(); ++i) {
+      geometry_msgs::msg::PoseStamped pose;
+      pose.header = path.header;
+      pose.pose.position.x = raw[i].x;
+      pose.pose.position.y = raw[i].y;
+      pose.pose.position.z = raw[i].z;
+      if (i + 1 < raw.size()) {
+        const double yaw = std::atan2(raw[i + 1].y - raw[i].y,
+                                      raw[i + 1].x - raw[i].x);
+        tf2::Quaternion q;
+        q.setRPY(0, 0, yaw);
+        pose.pose.orientation = tf2::toMsg(q);
+      } else if (apply_final_orientation) {
+        pose.pose.orientation = final_orientation;
+      } else if (i > 0) {
+        // 失败/取消时返回的只是已成功前缀，不套用最终目标朝向。
+        pose.pose.orientation = path.poses[i - 1].pose.orientation;
+      } else {
+        pose.pose.orientation.w = 1.0;
+      }
+      path.poses.push_back(pose);
+    }
+  }
+
+  static void appendActionSegment(
+    std::vector<global_planner::PointPose> & combined,
+    const std::vector<global_planner::PointPose> & segment)
+  {
+    constexpr double kSamePointTolerance = 1.0e-6;
+    for (const auto & point : segment) {
+      if (!combined.empty()) {
+        const auto & previous = combined.back();
+        if (std::abs(previous.x - point.x) <= kSamePointTolerance &&
+          std::abs(previous.y - point.y) <= kSamePointTolerance &&
+          std::abs(previous.z - point.z) <= kSamePointTolerance)
+        {
+          continue;  // 去掉段间重复连接点，也避免重复的连续点。
+        }
+      }
+      combined.push_back(point);
+    }
+  }
+
+  template<typename ResultT>
+  static void setActionPlanningTime(
+    const std::shared_ptr<ResultT> & result,
+    const std::chrono::steady_clock::time_point & t0)
+  {
+    const double elapsed =
+      std::chrono::duration<double>(std::chrono::steady_clock::now() - t0).count();
+    result->planning_time = rclcpp::Duration::from_seconds(elapsed);
+  }
+
   // ===== Nav2 ComputePathToPose action 处理 =====
   void executeComputePathToPose(
     const std::shared_ptr<rclcpp_action::ServerGoalHandle<nav2_msgs::action::ComputePathToPose>> handle)
@@ -594,9 +692,11 @@ private:
     auto result = std::make_shared<nav2_msgs::action::ComputePathToPose::Result>();
     result->path.header.frame_id = frame_id_;
     result->path.header.stamp = now();
+    const auto action_t0 = std::chrono::steady_clock::now();
 
     if (!planner_ || !octree_) {
-      RCLCPP_ERROR(get_logger(), "Planner/OctoMap not ready");
+      RCLCPP_ERROR(get_logger(), "[Nav2 Action] Planner/OctoMap not ready");
+      setActionPlanningTime(result, action_t0);
       handle->abort(result);
       return;
     }
@@ -604,134 +704,162 @@ private:
     // start from TF, goal from action request
     global_planner::PointPose sp;
     if (!getRobotPose(sp)) {
+      setActionPlanningTime(result, action_t0);
       handle->abort(result);
       return;
     }
 
-    global_planner::PointPose gp;
-    gp.x = goal->goal.pose.position.x;
-    gp.y = goal->goal.pose.position.y;
-    gp.z = goal->goal.pose.position.z + goal_z_;
+    const global_planner::PointPose gp = actionGoalToPlanner(goal->goal);
 
     RCLCPP_INFO(get_logger(), "[Nav2 Action] Planning [%.2f,%.2f,%.2f] -> [%.2f,%.2f,%.2f]",
                 sp.x, sp.y, sp.z, gp.x, gp.y, gp.z);
 
-    const auto t0 = std::chrono::steady_clock::now();
-    planner_->makePlan(sp, gp);
-    planner_->smoothPath();
-
     std::vector<global_planner::PointPose> raw;
-    planner_->getPlannerResults(raw);
-    const double elapsed =
-      std::chrono::duration<double>(std::chrono::steady_clock::now() - t0).count();
-
-    if (raw.empty()) {
+    double elapsed = 0.0;
+    if (!planActionSegment(sp, gp, raw, elapsed)) {
       RCLCPP_WARN(get_logger(), "[Nav2 Action] Empty path (%.2f s)", elapsed);
+      setActionPlanningTime(result, action_t0);
       handle->abort(result);
       return;
     }
 
     // build nav_msgs::Path with orientation interpolation
-    result->path.poses.reserve(raw.size());
-    for (size_t i = 0; i < raw.size(); ++i) {
-      geometry_msgs::msg::PoseStamped pose;
-      pose.header = result->path.header;
-      pose.pose.position.x = raw[i].x;
-      pose.pose.position.y = raw[i].y;
-      pose.pose.position.z = raw[i].z;
-      if (i < raw.size() - 1) {
-        double yaw = std::atan2(raw[i + 1].y - raw[i].y, raw[i + 1].x - raw[i].x);
-        tf2::Quaternion q;
-        q.setRPY(0, 0, yaw);
-        pose.pose.orientation = tf2::toMsg(q);
-      } else {
-        // 最后一个点使用 goal 的目标朝向
-        pose.pose.orientation = goal->goal.pose.orientation;
-      }
-      result->path.poses.push_back(pose);
-    }
+    fillActionPath(result->path, raw, goal->goal.pose.orientation);
 
     // publish to /plan for RViz
     nav_msgs::msg::Path viz_path = result->path;
     path_pub_->publish(viz_path);
 
+    setActionPlanningTime(result, action_t0);
     handle->succeed(result);
     RCLCPP_INFO(get_logger(), "[Nav2 Action] Planned %zu poses in %.2f s", raw.size(), elapsed);
   }
 
-  // ===== Nav2 ComputePathThroughPoses action 处理（复用同一 planner）=====
+  // ===== Nav2 ComputePathThroughPoses action 处理（逐段规划并拼接）=====
   void executeComputePathThroughPoses(
     const std::shared_ptr<rclcpp_action::ServerGoalHandle<nav2_msgs::action::ComputePathThroughPoses>> handle)
   {
+    using Action = nav2_msgs::action::ComputePathThroughPoses;
     const auto goal = handle->get_goal();
-    if (goal->goals.empty()) {
-      handle->abort(std::make_shared<nav2_msgs::action::ComputePathThroughPoses::Result>());
-      return;
-    }
-    // 使用最后一个途经点作为目标，行为与 ComputePathToPose 一致
-    const auto & gpose = goal->goals.back().pose;
-
-    auto result = std::make_shared<nav2_msgs::action::ComputePathThroughPoses::Result>();
+    auto result = std::make_shared<Action::Result>();
     result->path.header.frame_id = frame_id_;
     result->path.header.stamp = now();
+    const auto action_t0 = std::chrono::steady_clock::now();
+
+    if (goal->goals.empty()) {
+      RCLCPP_ERROR(get_logger(), "[Nav2 ThroughPoses] Goal rejected: goals is empty");
+      setActionPlanningTime(result, action_t0);
+      handle->abort(result);
+      return;
+    }
+
+    std::vector<global_planner::PointPose> combined_path;
+    auto finish_with_prefix = [&](bool canceled) {
+      if (!combined_path.empty()) {
+        fillActionPath(result->path, combined_path, goal->goals.back().pose.orientation, false);
+      }
+      setActionPlanningTime(result, action_t0);
+      if (canceled) {
+        handle->canceled(result);
+      } else {
+        handle->abort(result);
+      }
+    };
 
     if (!planner_ || !octree_) {
-      RCLCPP_ERROR(get_logger(), "Planner/OctoMap not ready");
-      handle->abort(result);
+      RCLCPP_ERROR(get_logger(), "[Nav2 ThroughPoses] Planner/OctoMap not ready");
+      finish_with_prefix(false);
       return;
     }
 
-    global_planner::PointPose sp;
-    if (!getRobotPose(sp)) {
-      handle->abort(result);
+    if (!rclcpp::ok() || handle->is_canceling()) {
+      RCLCPP_INFO(get_logger(), "[Nav2 ThroughPoses] Canceled before planning");
+      finish_with_prefix(true);
       return;
     }
 
-    global_planner::PointPose gp;
-    gp.x = gpose.position.x;
-    gp.y = gpose.position.y;
-    gp.z = gpose.position.z + goal_z_;
-
-    RCLCPP_INFO(get_logger(), "[Nav2 ThroughPoses] Planning [%.2f,%.2f,%.2f] -> [%.2f,%.2f,%.2f]",
-                sp.x, sp.y, sp.z, gp.x, gp.y, gp.z);
-
-    const auto t0 = std::chrono::steady_clock::now();
-    planner_->makePlan(sp, gp);
-    planner_->smoothPath();
-
-    std::vector<global_planner::PointPose> raw;
-    planner_->getPlannerResults(raw);
-    const double elapsed =
-      std::chrono::duration<double>(std::chrono::steady_clock::now() - t0).count();
-
-    if (raw.empty()) {
-      RCLCPP_WARN(get_logger(), "[Nav2 ThroughPoses] Empty path (%.2f s)", elapsed);
-      handle->abort(result);
+    global_planner::PointPose segment_start;
+    if (goal->use_start) {
+      segment_start = actionStartToPlanner(goal->start);
+    } else if (!getRobotPose(segment_start)) {
+      RCLCPP_ERROR(get_logger(),
+                   "[Nav2 ThroughPoses] Failed to get robot pose for initial segment");
+      finish_with_prefix(false);
       return;
     }
 
-    result->path.poses.reserve(raw.size());
-    for (size_t i = 0; i < raw.size(); ++i) {
-      geometry_msgs::msg::PoseStamped pose;
-      pose.header = result->path.header;
-      pose.pose.position.x = raw[i].x;
-      pose.pose.position.y = raw[i].y;
-      pose.pose.position.z = raw[i].z;
-      if (i < raw.size() - 1) {
-        double yaw = std::atan2(raw[i + 1].y - raw[i].y, raw[i + 1].x - raw[i].x);
-        tf2::Quaternion q;
-        q.setRPY(0, 0, yaw);
-        pose.pose.orientation = tf2::toMsg(q);
-      } else {
-        // 最后一个点使用 goal 的目标朝向
-        pose.pose.orientation = gpose.orientation;
+    RCLCPP_INFO(
+      get_logger(),
+      "[Nav2 ThroughPoses] Planning %zu segment(s), %s start [%.2f,%.2f,%.2f]",
+      goal->goals.size(), goal->use_start ? "requested" : "robot",
+      segment_start.x, segment_start.y, segment_start.z);
+
+    for (size_t i = 0; i < goal->goals.size(); ++i) {
+      if (!rclcpp::ok() || handle->is_canceling()) {
+        RCLCPP_INFO(get_logger(),
+                    "[Nav2 ThroughPoses] Canceled before goal index %zu", i);
+        finish_with_prefix(true);
+        return;
       }
-      result->path.poses.push_back(pose);
+
+      const global_planner::PointPose segment_goal =
+        actionGoalToPlanner(goal->goals[i]);
+      RCLCPP_INFO(
+        get_logger(),
+        "[Nav2 ThroughPoses] Goal index %zu/%zu: [%.2f,%.2f,%.2f] -> [%.2f,%.2f,%.2f]",
+        i, goal->goals.size() - 1,
+        segment_start.x, segment_start.y, segment_start.z,
+        segment_goal.x, segment_goal.y, segment_goal.z);
+
+      std::vector<global_planner::PointPose> segment_raw;
+      double segment_elapsed = 0.0;
+      const bool segment_planned =
+        planActionSegment(segment_start, segment_goal, segment_raw, segment_elapsed);
+
+      if (segment_planned) {
+        RCLCPP_INFO(
+          get_logger(),
+          "[Nav2 ThroughPoses] Goal index %zu planned %zu pose(s) in %.2f s",
+          i, segment_raw.size(), segment_elapsed);
+        appendActionSegment(combined_path, segment_raw);
+        // 下一段从本段实际规划末端继续，而不是直接使用未经吸附/平滑的输入航点。
+        segment_start = segment_raw.back();
+      }
+
+      if (!rclcpp::ok() || handle->is_canceling()) {
+        RCLCPP_INFO(get_logger(),
+                    "[Nav2 ThroughPoses] Canceled during goal index %zu; returning prefix", i);
+        finish_with_prefix(true);
+        return;
+      }
+
+      if (!segment_planned) {
+        RCLCPP_ERROR(
+          get_logger(),
+          "[Nav2 ThroughPoses] Failed to plan goal index %zu after %.2f s; "
+          "returning %zu successful prefix pose(s)",
+          i, segment_elapsed, combined_path.size());
+        finish_with_prefix(false);
+        return;
+      }
     }
 
-    path_pub_->publish(result->path);
+    if (combined_path.empty()) {
+      RCLCPP_ERROR(get_logger(),
+                   "[Nav2 ThroughPoses] Combined path is empty after all segments");
+      finish_with_prefix(false);
+      return;
+    }
+
+    fillActionPath(result->path, combined_path, goal->goals.back().pose.orientation);
+    if (path_pub_) {
+      path_pub_->publish(result->path);
+    }
+    setActionPlanningTime(result, action_t0);
     handle->succeed(result);
-    RCLCPP_INFO(get_logger(), "[Nav2 ThroughPoses] Planned %zu poses in %.2f s", raw.size(), elapsed);
+    RCLCPP_INFO(get_logger(),
+                "[Nav2 ThroughPoses] Planned %zu segment(s), %zu combined poses",
+                goal->goals.size(), result->path.poses.size());
   }
 
   void publishMap()
